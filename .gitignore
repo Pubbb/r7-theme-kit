@@ -1,0 +1,13 @@
+# Uniden's firmware and anything built from it must never be committed
+firmware/*
+!firmware/README.md
+*.bin
+*.BIN
+*.zip
+build/
+out/
+
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

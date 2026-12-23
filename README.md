@@ -1,0 +1,96 @@
+# R7 theme kit
+
+Make your own animated theme for the **Uniden R7** radar detector: start-up, home screen, radar alerts and laser alerts.
+It is written so that you can hand it to an AI coding agent and describe what you want.
+
+![The example theme](docs/example.png)
+
+That is the example theme, `night_grid`. All of its art is made by code in this repository.
+
+**What it changes:** only what is drawn on the screen. Detection, filters, GPS, voice and settings stay Uniden's.
+**What it doesn't include:** any Uniden firmware, code or pictures. You download the official update yourself, and the kit changes a copy of it on your computer.
+
+> **Read this before you flash anything**
+> - This is unofficial. It isn't made, approved or supported by Uniden, and it may void your warranty.
+> - Flashing modified firmware can leave the detector unusable. Uniden's tool has a Recovery Mode that usually rescues a failed
+>   update, but we don't know of a test on an R7 with a badly broken theme. If you can't accept losing the detector, stop at the preview.
+> - A theme built with this method runs on one real R7. The example here, and this version of the kit, have only run in the emulator.
+> - Radar detectors are illegal in some places, and so is changing firmware. Check the rules where you live.
+> - Don't look at the animation while you drive. The sounds still tell you everything.
+
+## Use it with an AI agent
+
+1. Download or clone this repository and open the folder in your agent (Claude Code, Codex, Cursor or similar).
+2. Download two files from [Uniden's R7 download page](https://www.uniden.info/download/index.cfm?s=R7):
+   **Firmware Update V1.53** and the **Update Tool** for Windows.
+3. Tell your agent something like this:
+
+> Read AGENTS.md and follow it. I want a theme for my R7 that looks like ______.
+> The official firmware is in my Downloads folder. Show me the preview before you build the final file.
+
+The agent sets everything up, draws the theme, shows you pictures and tests it in an emulator against the original firmware.
+You do the flashing, with Uniden's own tool: [docs/FLASHING.md](docs/FLASHING.md).
+
+## Use it by hand
+
+### Set up
+
+You need Python 3.10 or newer and [Rust](https://rustup.rs). Rust 1.100.1 is the tested version, and the kit picks it by itself once it is installed:
+
+```
+rustup toolchain install 1.100.1 --profile minimal
+```
+
+Windows:
+
+```
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+python kit.py setup "C:\path\to\the\firmware.zip"
+```
+
+macOS or Linux (flashing is best done on Windows):
+
+```
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python kit.py setup /path/to/the/firmware.zip
+```
+
+With another Rust version, add its library for this chip: `rustup target add thumbv7em-none-eabi`. That route is not tested on a detector.
+
+### Make a theme
+
+| Command | What it does |
+| --- | --- |
+| `python kit.py new my_theme` | Copies the example to `themes/my_theme` |
+| `python kit.py preview my_theme` | Pictures of every screen in `out/`. Add `--gif` for a one-minute drive |
+| `python kit.py play my_theme` | Live window with buttons and fake radar signals |
+| `python kit.py check my_theme --quick` | Compares it with the original firmware in about a minute |
+| `python kit.py build my_theme` | Full comparison, then writes the file to flash in `out/` |
+
+A theme is two files: `theme.py` (colours, pictures, texts) and `theme.rs` (what goes where, and what moves).
+[docs/ENGINE.md](docs/ENGINE.md) lists everything they can use.
+
+## Only this model, only this version
+
+The kit works with the **R7** and firmware **v1.53**, and refuses anything else, because it depends on exact locations inside that version.
+If Uniden releases a new version, those have to be found again ([docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)).
+Some R7s may have a different display chip. On those a theme should simply not show up; this hasn't been tried.
+
+## Sharing
+
+- **Share your theme folder** (`themes/my_theme`), never the finished `.bin`. That file contains Uniden's firmware.
+- Share only art that you made or may use. Car, film and game logos are fine to look at on your own detector, but not yours to publish.
+- Never add modified or paid firmware from other people.
+
+## Licence and credits
+
+The code, documents and example theme are under the [MIT licence](LICENSE). It doesn't cover Uniden's firmware.
+"Uniden" and "R7" are used only to say which device this is for, and belong to their owners.
+
+The file format was worked out from Uniden's public updates and cross-checked against two earlier projects:
+[Uniden-Firmware-Decompilation-Tool](https://github.com/Ashwin-Iyer1/Uniden-Firmware-Decompilation-Tool) and
+[uniden-firmware-tool](https://github.com/AngeloD2022/uniden-firmware-tool). None of their code is used here.

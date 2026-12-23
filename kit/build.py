@@ -1,0 +1,231 @@
+"""Builds a theme into a copy of the owner's official firmware file. Never changes the original, never flashes.
+
+What goes where:
+  * the engine, the theme and its art are added after the end of the display program (0x2fa00 to 0x3f800)
+  * one call in the main loop, "update the display", goes through a hook: for the home screen and radar/laser
+    alerts stock still runs as usual but its drawing is silenced, then the theme is painted
+  * the 8 lowest-level display routines get that silence switch, stock's own scan bar is switched off,
+    and the boot logo call goes to the theme's start-up sequence
+  * radar, GPS, sound and the second display program stay byte-identical, which is checked before anything is written
+"""
+import hashlib
+import importlib.util
+import os
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+
+import r7container as rc
+from art import Art, common
+
+ROOT = Path(__file__).resolve().parent.parent
+CODE_SHA = 'e8cc2ed70445684b34940aaf6e61ba90dea3ef167552de35b895f6a532e36f28'      # stock v1.53, all sections except the camera database
+STOCK_LEN, STOCK_PAD = 0x2f8d8, 0x2fa00
+LIMIT = 0x3f800                                   # the firmware keeps its own data in this flash page
+HOOKS_AT, ART_AT = 0x2fa00, 0x2fb40
+UPDATE_CALL, UPDATE = 0x1c05c, 0x700c             # main loop: update the display
+SCAN_CALL, SCAN = 0x9296, 0x58dc                  # stock's scan bar
+BOOT_CALL, BOOT_LOGO = 0x505e, 0x6dd4
+HOLD_AT, HOLD_STEPS, DELAY_MS = 0x5076, 14, 0xf570      # the start-up picture stays 14 x 50 ms
+GATE = 0x20001200                                 # same as ST in engine.rs
+LCD = {0x1785c: 'begin', 0x17866: 'begin', 0x17870: 'setx', 0x17880: 'setx', 0x17890: 'sety', 0x178a0: 'sety',
+       0x17932: 'put', 0x1793e: 'put'}
+RUST_TESTED = '1.100.1'
+
+
+class Problem(Exception):
+    """something the person or agent has to fix; shown without a traceback"""
+
+
+def is_stock(data):
+    """Unmodified R7 v1.53? Uniden reissues it with newer camera databases, so that one section may differ."""
+    h = hashlib.sha256()
+    try:
+        for t in rc.parse(data):
+            if t['name'] not in ('HEADER', 'GPSD'):
+                h.update(t['name'].encode() + data[t['payload_off']:t['payload_off'] + t['padded']] + bytes.fromhex(t.get('trailer', '')))
+    except (AssertionError, ValueError, KeyError, struct.error, IndexError):
+        return False
+    return h.hexdigest() == CODE_SHA
+
+
+def stock_file():
+    found = [p for p in sorted((ROOT / 'firmware').glob('*.bin')) if is_stock(p.read_bytes())]
+    if not found:
+        raise Problem('There is no original R7 v1.53 firmware in firmware/. Run:  python kit.py setup <the zip from Uniden>')
+    return found[-1], found[-1].read_bytes()
+
+
+def load_theme(name):
+    d = ROOT / 'themes' / name
+    if not (d / 'theme.py').exists():
+        raise Problem('No theme called %r. Themes here: %s' % (name, ', '.join(p.parent.name for p in ROOT.glob('themes/*/theme.py'))))
+    spec = importlib.util.spec_from_file_location('theme_' + name, d / 'theme.py')
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return d, m
+
+
+def branch(src, dst, link=True):
+    """Thumb-2 bl / b.w instruction"""
+    off = dst - (src + 4)
+    assert off % 2 == 0 and abs(off) < 1 << 24
+    s_ = off >> 24 & 1
+    j1, j2 = 1 ^ (off >> 23 & 1) ^ s_, 1 ^ (off >> 22 & 1) ^ s_
+    return struct.pack('<HH', 0xF000 | s_ << 10 | off >> 12 & 0x3FF, (0xD000 if link else 0x9000) | j1 << 13 | j2 << 11 | off >> 1 & 0x7FF)
+
+
+_exe = []
+
+
+def rust(*args, **kw):
+    """Runs rustc: R7_RUSTC if set, else the tested version if rustup has it, else whatever is installed."""
+    if not _exe:
+        own = os.environ.get('R7_RUSTC')
+        pinned = ['rustc', '+' + RUST_TESTED]
+        _exe[:] = own.split() if own else ['rustc']
+        if not own and shutil.which('rustup') and shutil.which('rustc'):
+            have = subprocess.run(['rustup', 'toolchain', 'list'], capture_output=True, text=True).stdout
+            if any(line.startswith(RUST_TESTED + '-') for line in have.splitlines()):
+                _exe[:] = pinned
+    if not shutil.which(_exe[0]):
+        raise Problem('Rust is not installed. See "Set up" in README.md.')
+    return subprocess.run([*_exe, *args], capture_output=True, text=True, **kw)
+
+
+def compile_theme(gen, theme_rs, at, work):
+    work.mkdir(parents=True, exist_ok=True)
+    eng = ROOT / 'engine'
+    read = lambda p: p.read_text(encoding='utf-8')  # noqa: E731
+    body = gen + read(eng / 'engine.rs') + '\n// ======== theme.rs ========\n' + read(theme_rs)
+    target = 'thumbv7em-none-eabi'
+    libdir = Path(rust('--print', 'target-libdir', '--target', target).stdout.strip() or '.')
+    corelib = sorted(libdir.glob('libcore-*.rlib'))
+    heads = [('built-in support', '#![feature(no_core, lang_items, intrinsics, rustc_attrs)]\n#![allow(internal_features, dead_code)]\n#![no_core]\n#![no_std]\n'
+              '#![no_builtins]\n#![crate_type = "rlib"]\n' + read(eng / 'mini.rs'), [])]
+    if corelib:
+        heads.append(('Rust core library', '#![allow(dead_code)]\n#![no_std]\n#![no_builtins]\n#![crate_type = "rlib"]\n' + read(eng / 'with_core.rs'),
+                      [str(corelib[0]), *map(str, libdir.glob('libcompiler_builtins-*.rlib'))]))
+    errs = []
+    for how, head, libs in heads:
+        (work / 'all.rs').write_text(head + body, encoding='utf-8')
+        r = rust('--target', target, '-C', 'opt-level=2', '-C', 'overflow-checks=off', '-C', 'panic=abort', '--emit=obj', '-o', str(work / 'all.o'),
+                 str(work / 'all.rs'), env=dict(os.environ, RUSTC_BOOTSTRAP='1'))
+        if r.returncode == 0:
+            break
+        errs.append('--- with %s:\n%s' % (how, r.stderr[-3500:]))
+    else:
+        have = rust('--version').stdout.split()[1:2]
+        first = next(i for i, l in enumerate((head + body).splitlines(), 1) if '======== theme.rs' in l)
+        raise Problem('\n'.join(errs) + '\n\nThe theme did not compile. In build/.../all.rs your theme.rs starts at line %d.' % (first + 1)
+                      + ('' if have == [RUST_TESTED] else '\nIf the errors are about lang items: this kit was tested with Rust %s and you have %s. See "Set up" in README.md.'
+                         % (RUST_TESTED, ' '.join(have))))
+    (work / 'link.ld').write_text('ENTRY(render)\nSECTIONS { . = 0x%x; .text : { *(.text .text.* .rodata .rodata.*) }\n'
+                                  '.data : { *(.data .data.* .bss .bss.*) }\n/DISCARD/ : { *(.ARM.* .comment .note.*) } }\n' % at)
+    root = Path(rust('--print', 'sysroot').stdout.strip())
+    lld = next((p for p in root.glob('lib/rustlib/*/bin/rust-lld*') if p.is_file()), None)
+    if lld is None:
+        raise Problem('rust-lld was not found. Install Rust with rustup (https://rustup.rs), not from a Linux package manager.')
+    r = subprocess.run([str(lld), '-flavor', 'gnu', '-T', str(work / 'link.ld'), '--gc-sections', '-u', 'boot_frame', '-u', 'classify',
+                        '-o', str(work / 'all.elf'), str(work / 'all.o'), *libs], capture_output=True, text=True)
+    if r.returncode:
+        raise Problem('Linking failed. If it says "undefined symbol: core::panicking...", theme.rs divides by a variable or indexes an array.\n' + r.stderr[-2500:])
+    e = (work / 'all.elf').read_bytes()
+    shoff, = struct.unpack_from('<I', e, 32)
+    n, strx = struct.unpack_from('<HH', e, 48)
+    sh = [struct.unpack_from('<10I', e, shoff + i * 40) for i in range(n)]
+    name = lambda t, o: e[sh[t][4] + o:e.index(b'\0', sh[t][4] + o)].decode()  # noqa: E731
+    secs = {name(strx, h[0]): h for h in sh}
+    text = secs['.text']
+    if text[3] != at or secs.get('.data', (0,) * 10)[5]:
+        raise Problem('theme.rs uses a static variable. There is no room for those: use v(0..15) and set() instead.')
+    syms = {}
+    for i in range(secs['.symtab'][5] // 16):
+        nm, val, *_ = struct.unpack_from('<IIIBBH', e, secs['.symtab'][4] + i * 16)
+        syms[name(secs['.symtab'][6], nm)] = val & ~1
+    return e[text[4]:text[4] + text[5]], syms
+
+
+def hooks(syms, boot_frames, boot_ms):
+    """The few instructions that connect stock to the engine. Hex on the left, meaning on the right; an address is a call to it."""
+    skip = {'begin': '19b9', 'setx': '31b9', 'sety': '31b9', 'put': '21b9'}
+    gate = lambda k: '41f20021 c2f20001 0978 ' + skip[k]        # noqa: E731    r1 = byte at GATE; if set, jump to the final "return"
+    assert GATE == 0x20001200                                  # written into the instructions above and below
+    out3 = '4ff0c042 1170 5070'                                # r2 = display; command r1; data r0
+    src = {
+        'begin': [gate('begin'), '5c20 4ff0c041 0870', '7047'],             # command 0x5c: pixels follow; return
+        'setx': [gate('setx'), '1521', out3, 'af21 5170', '7047'],          # command 0x15: from column r0 to 175; return
+        'sety': [gate('sety'), '7521', out3, '3b21 5170', '7047'],          # command 0x75: from line r0 to 59; return
+        'put': [gate('put'), '0112 4ff0c042 5170 5070', '7047'],            # pixel: high byte, low byte; return
+        'update': ['70b5', syms['classify'],                                # save registers; r0 = whose screen is it?
+                   '0446 41f20025 c2f20005',                                # r4 = answer, r5 = GATE
+                   '0cb1 0121 2970',                                        # ours: close the gate
+                   UPDATE,                                                  # stock does all its work, unseen if the gate is closed
+                   '0021 2970 2046', syms['render'],                        # open the gate; paint(answer)
+                   '70bd'],                                                 # restore and return
+        'boot': ['10b5 0024', '2046', syms['boot_frame'],                   # r4 = 0; again: boot_frame(r4)
+                 '%02x20' % boot_ms, DELAY_MS,                              # wait
+                 '641c %02x2c f6db' % boot_frames, '10bd']}                 # r4 += 1; if r4 < boot_frames: again; return
+    out, at = b'', {}
+    for k, parts in src.items():
+        at[k] = HOOKS_AT + len(out)
+        for x in parts:
+            out += branch(HOOKS_AT + len(out), x) if isinstance(x, int) else bytes.fromhex(x)
+        out += b'\0' * (-len(out) % 4)
+    assert len(out) <= ART_AT - HOOKS_AT
+    return out + b'\xff' * (ART_AT - HOOKS_AT - len(out)), at
+
+
+def build(name):
+    """Returns (finished file, info). Writes only into build/."""
+    _, stock = stock_file()
+    folder, theme = load_theme(name)
+    frames, boot_ms, frame_ms = (getattr(theme, k, d) for k, d in (('BOOT_FRAMES', 20), ('BOOT_MS', 60), ('FRAME_MS', 60)))
+    if not (1 <= frames <= 60 and 20 <= boot_ms <= 200 and frames * (boot_ms + 15) <= 2600):
+        raise Problem('Start-up too long: BOOT_FRAMES x (BOOT_MS + 15) must stay under 2600 ms, because the radar only starts afterwards.')
+    if not 40 <= frame_ms <= 200:
+        raise Problem('FRAME_MS must be 40 to 200.')
+    u = {t['name']: t for t in rc.parse(stock)}['ui_nu']
+    key = rc.KEYS['ui_nu']
+    plain = bytearray(rc.descramble(stock[u['payload_off']:u['payload_off'] + STOCK_PAD], key))
+    orig = bytes(plain)
+    a = Art(ART_AT, folder)
+    common(a, getattr(theme, 'BAND_COLOURS', {}))
+    a.number('BOOT_FRAMES', frames)
+    used = len(a.b)
+    try:
+        theme.art(a)
+    except AssertionError as e:
+        raise Problem('Art: %s' % e)
+    a._add(None, b'', 16)
+    gen = a.rust() + 'const FRAME_TICKS: u32 = %d;\n' % (frame_ms * 10)
+    code_at = ART_AT + len(a.b)
+    code, syms = compile_theme(gen, folder / 'theme.rs', code_at, ROOT / 'build' / name)
+    hk, at = hooks(syms, frames, boot_ms)
+    patches = {x: branch(x, at[k], link=False) for x, k in LCD.items()}
+    for x, old, new in ((UPDATE_CALL, UPDATE, at['update']), (BOOT_CALL, BOOT_LOGO, at['boot'])):
+        assert plain[x:x + 4] == branch(x, old)
+        patches[x] = branch(x, new)
+    assert plain[SCAN_CALL:SCAN_CALL + 4] == branch(SCAN_CALL, SCAN)
+    patches[SCAN_CALL] = bytes.fromhex('aff30080')             # do nothing
+    patches[HOLD_AT] = struct.pack('<H', 0x2C00 | HOLD_STEPS)
+    for x, b in patches.items():
+        plain[x:x + len(b)] = b
+    new = bytes(plain) + hk + bytes(a.b) + code
+    new += b'\xff' * (-len(new) % 4)
+    padded = rc.pad_len(len(new))
+    room = LIMIT - rc.pad_len(1) - code_at + len(a.b) - used
+    if padded > LIMIT:
+        big = sorted(a.sizes.items(), key=lambda kv: -kv[1])[:6]
+        raise Problem('Too big by %d bytes. Largest art: %s' % (padded - LIMIT, ', '.join('%s %d' % kv for kv in big)))
+    touched = {i for x, b in patches.items() for i in range(x, x + len(b))}
+    assert {i for i in range(STOCK_LEN) if new[i] != orig[i]} <= touched
+    w0, = struct.unpack_from('<I', stock, 0)
+    out = (struct.pack('<I', w0 & 0xFF000000 | len(new)) + stock[4:u['payload_off']] + rc.scramble(new, key)
+           + rc.ff_pad(key, padded - len(new)) + stock[u['payload_off'] + STOCK_PAD:])
+    for x, y in zip(rc.parse(stock), rc.parse(out), strict=True):
+        assert x['name'] == y['name']
+        if x['name'] != 'ui_nu':
+            assert stock[x['payload_off']:x['payload_off'] + x['padded']] == out[y['payload_off']:y['payload_off'] + y['padded']], x['name']
+    return out, dict(art=len(a.b) - used, code=len(code), room=room, left=LIMIT - padded, changed=sum(map(len, patches.values())), places=len(patches))

@@ -1,0 +1,422 @@
+"""Runs stock and a themed build side by side in the emulator, on identical input, and compares them.
+
+Must hold in every scenario:
+  * the radar decisions (band, level, direction, frequency, mute state, which screen) are the same, in the same order
+  * everything sent to the radar processor, every voice prompt and the saved settings are the same
+  * alert screens show what STOCK decided: band, full frequency, direction, signal strength, mute state
+  * screens a theme does not own (menus, popups, camera alerts, dark mode) are pixel-identical to stock
+  * no crash, no stray memory access, enough stack left, and the main loop is not slowed down
+"""
+import functools
+import hashlib
+import inspect
+import os
+import pickle
+import struct
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+import art
+import r7emu as E
+
+MUTE_KEY = 0x4860
+STATE = (('flags', 0x20000030, 'H'), ('type', 0x20000abc, 'B'), ('level', 0x20000ac0, 'B'), ('dir', 0x20000ac8, 'B'), ('freq', 0x20000ac4, 'I'),
+         ('mute', 0x2000036d, 'B'), ('m2', 0x2000036e, 'B'), ('m3', 0x2000036f, 'B'), ('icon', 0x200001e2, 'B'), ('screen', 0x20000349, 'B'),
+         ('pop1', 0x2000004d, 'B'), ('pop2', 0x20000050, 'B'), ('dark', 0x2000036c, 'B'))
+ENGINE_END, STACK_TOP = 0x200017b0, 0x20001ef8      # the engine's memory lies below the stack
+FILL = 0xA5C3
+
+
+def scenarios(quick=False):
+    """name -> (settings, steps); a step is (action, args, ms to run, what to check at the end)"""
+    out = {}
+    for band in E.BANDS:
+        for d in E.DIRECTIONS:
+            if quick and (band, d) not in (('Ka', 'front'), ('K', 'rear'), ('X', 'side'), ('MRCD', 'front'), ('POP', 'front')):
+                continue
+            out['%s %s' % (band, d)] = ({}, [('signal', (band, s, d), 240, 'alert') for s in range(8, 256, 18 if quick else 6)] + [('quiet', (), 0, 'home')])
+    fr = {'X': (10501, 10514, 10527, 10538, 10549), 'K': (24056, 24093, 24127, 24168, 24239), 'Ka': (33412, 33798, 34703, 34956, 35519, 35984)}
+    out['frequencies'] = ({}, [('signal', (b, 0x80, 'front', f), 700, 'alert') for b in fr for f in fr[b]])
+    out['laser guns, names on'] = ({0xa: 0}, [('laser', (g,), 400, 'laser') for g in (range(0, 23, 6) if quick else range(23))] + [('quiet', (), 0, 'home')])
+    out['several at once'] = ({}, [('signal', ('K', 0x40, 'front'), 900, 'alert'), ('signal', ('Ka', 0x90, 'rear'), 900, 'alert'),
+                                   ('signal', ('X', 0x60, 'side'), 900, 'alert'), ('laser', (2,), 900, None), ('laser', (None,), 5000, None),
+                                   ('signal', ('Ka', 0, 'rear'), 5000, 'alert'), ('quiet', (), 0, 'home')])
+    key = lambda pin: [('down', (pin,), 120, None), ('up', (pin,), 700, 'any')]  # noqa: E731
+    out['mute button'] = ({}, [('signal', ('K', 0x60, 'front'), 900, 'alert')] + key(MUTE_KEY) + [('wait', (), 4000, 'alert')]
+                          + key(MUTE_KEY) + [('wait', (), 4000, 'alert'), ('quiet', (), 0, 'home')])
+    out['menu'] = ({}, key(E.MENU) + key(E.VOL_UP) + key(E.VOL_UP) + key(E.MENU) + key(E.VOL_DOWN) + key(E.MENU) + [('wait', (), 17000, 'any')])
+    out['camera, radar, camera'] = ({}, [('hold', (0x200005c7, 1), 1500, 'same'), ('signal', ('Ka', 0x80, 'front'), 1500, 'alert'), ('quiet', (), 0, 'same'),
+                                         ('laser', (2,), 900, 'laser'), ('quiet', (), 0, 'same'), ('hold', (0x2000036c, 1), 1500, 'same'),
+                                         ('unhold', (0x200005c7, 0x7f), 1500, 'same')])
+    gps = ((64, 1, 9, 41, 310), (8, 0, 0, 5, -20), (128, 7, 23, 59, 12345), (199, 2, 12, 0, 0))
+    for k, u in ((0, 1), (1, 1), (1, 0), (2, 1), (4, 1), (4, 0), (5, 1)):      # off, altitude, battery, speed, compass
+        if not quick or (k, u) in ((1, 1), (4, 1)):
+            out['left box %d%s' % (k, ' metric' * (1 - u))] = ({0xd4: k, 0xc0: u}, [('wait', (), 500, 'home')] + [('gps', v, 700, 'home') for v in gps]
+                                                                + [('signal', ('K', 0x60, 'front'), 900, 'alert'), ('quiet', (), 0, 'home')])
+    for v, c in (('quiet ride', 0x200009c3), ('blocked', 0x2000099c), ('auto mute memory', 0x2000036e))[:1 if quick else 3]:
+        out[v] = ({}, [('hold', (c, 1), 1500, 'home'), ('signal', ('K', 0x60, 'front'), 1500, 'alert'), ('quiet', (), 0, 'home')])
+    if quick:
+        return out
+    out['laser guns, names off'] = ({0xa: 1}, [('laser', (g,), 400, 'laser') for g in (0, 9, 20)] + [('quiet', (), 0, 'home')])
+    out['volume'] = ({}, key(E.VOL_UP) + [('wait', (), 4000, 'home'), ('signal', ('Ka', 0x60, 'front'), 900, 'alert')] + key(E.VOL_DOWN) + [('wait', (), 4000, 'alert')])
+    out['dim button'] = ({}, sum([key(MUTE_KEY) for _ in range(6)], []) + [('wait', (), 3000, 'any'), ('signal', ('K', 0x60, 'front'), 900, 'any'), ('quiet', (), 0, 'any')])
+    out['dark mode'] = ({}, [('hold', (0x2000036c, 1), 1500, 'same'), ('signal', ('Ka', 0x80, 'rear'), 900, 'any'), ('quiet', (), 0, 'same'), ('hold', (0x2000036c, 5), 1500, 'home')])
+    for k, n in ((0, 'time'), (2, 'mode')):
+        out['home display: ' + n] = ({0xd1: k}, [('wait', (), 500, 'home'), ('gps', (64, 1, 9, 41, 310), 900, 'home'), ('signal', ('K', 0x60, 'front'), 900, 'alert'),
+                                                 ('quiet', (), 0, 'home')])
+    for k, n in ((0, 'advanced'), (1, 'city'), (2, 'other')):
+        out['driving mode: ' + n] = ({0xc9: k}, [('wait', (), 500, 'home'), ('signal', ('X', 0x60, 'front'), 900, 'alert'), ('quiet', (), 0, 'home')])
+    for t in (0, 1, 2, 3, 5, 8, 12):
+        out['camera alert %d' % t] = ({}, [('gps', (50, 1, 9, 41, 310), 1000, 'home'), ('hold', (0x200005c7, t), 1500, 'same'), ('unhold', (0x200005c7, 0x7f), 2500, 'home')])
+    for at, codes in ((0x2000004d, (1, 2, 3, 4, 5, 11, 12, 16)), (0x20000050, (13, 14, 15, 17))):
+        for c in codes:
+            out['popup %d' % c] = ({}, [('hold', (at, c), 700, 'any'), ('unhold', (at, 0), 1500, 'home'), ('signal', ('K', 0x40, 'front'), 900, 'alert'),
+                                        ('hold', (at, c), 700, 'same'), ('unhold', (at, 0), 1500, 'alert')])
+    out['self test on'] = ({0xc8: 1}, [('wait', (), 9000, 'home'), ('signal', ('X', 0x60, 'front'), 900, 'alert')])
+    out['no GPS'] = ({}, [('wait', (), 2000, 'home'), ('wait', (), 9000, 'home')])
+    return out
+
+
+def rd(m, a, f):
+    return struct.unpack('<' + f, m.uc.mem_read(a, struct.calcsize(f)))[0]
+
+
+def boot(image, pokes):
+    """Start it and run to a whole second at least 1.5 s into the main loop, so stock and theme are in step with the 1 s timers."""
+    m = E.R7(image, pokes={0xc8: 0, 0xd1: 1, **pokes})
+    while m.main_at is None and m.fault is None and m.t < 80000:
+        m.run(5)
+    sp = m.uc.reg_read(E.A.UC_ARM_REG_SP)
+    n = (sp - 64 - ENGINE_END) // 2
+    m.uc.mem_write(ENGINE_END, struct.pack('<H', FILL) * n)      # to see later how deep the stack went
+    m.run((-(m.t + 15000) % 10000 + 15000) / 10 + (6000 if pokes.get(0xc8) else 0))
+    return m
+
+
+def run(job):
+    try:
+        return run_(job)
+    except Exception as e:                      # one broken scenario must not hide the others
+        import traceback
+        return dict(name=job[2], which=job[1], error=''.join(traceback.format_exception(e))[-900:])
+
+
+def run_(job):
+    image, which, name, (pokes, steps) = job
+    m = boot(image, pokes)
+    held, ev, shots, base = {}, [], [], m.t
+    radar, said, sent = [], len(m.dsp.log), {k: len(v) for k, v in m.uart_tx.items()}
+    for act, args, ms, what in steps:
+        if act in ('down', 'up'):
+            m.pins[args[0]] = int(act == 'up')
+        elif act in ('hold', 'unhold'):
+            held[args[0]] = args[1]
+        elif act != 'wait':
+            getattr(m, act)(*args)
+        settle = act == 'quiet'                 # wait for the alert to fade, in whole seconds
+        for i in range(3200 if settle else int(ms / 5)):
+            if settle and i and i % 200 == 0 and s[0] == 0:
+                break
+            for a, v in held.items():
+                m.uc.mem_write(a, bytes([v]))
+            if m.fault:
+                break
+            m.run(5)
+            radar += [((m.t - base) / 10, v) for v in m.dsp.log[said:]]
+            said = len(m.dsp.log)
+            s = tuple(rd(m, a, f) for _, a, f in STATE)
+            if not ev or ev[-1][1] != s:
+                ev.append(((m.t - base) / 10, s))
+        pair = []                               # three looks, as any one can catch a picture half painted
+        for _ in range(3 if what else 0):
+            pair.append((dict(zip([n for n, _, _ in STATE], (rd(m, a, f) for _, a, f in STATE)), box=rd(m, 0x200001e0, 'B'),
+                              gps=bytes(m.uc.mem_read(E.GPS_RECORD, 9)), volt=rd(m, 0x20000022, 'B'), gun=rd(m, 0x20000036, 'B'),
+                              names=rd(m, E.CONFIG + 0xa, 'B') != 1, main=rd(m, E.CONFIG + 0xd1, 'B')), m.oled.fb.copy()))
+            for a, v in held.items():
+                m.uc.mem_write(a, bytes([v]))
+            m.run(12)
+        moves = len([1 for t, _ in m.frames if t > m.t / 10 - 2000])
+        shots.append((act, args, what, pair, moves))
+        if act == 'unhold':
+            held.pop(args[0])
+    ram = np.frombuffer(bytes(m.uc.mem_read(ENGINE_END, STACK_TOP - ENGINE_END)), '<u2')
+    hit = np.nonzero(ram != FILL)[0]
+    return dict(name=name, which=which, fault=m.fault, bad=m.bad[:2], oob=m.oled.oob, events=ev, shots=shots, radar=radar, spare=int(hit[0]) * 2 if len(hit) else 0,
+                voice=[(round(t - base / 10), v) for t, v in m.voice if t * 10 >= base], settings=bytes(m.ee.mem), loop=m.loop_gap / 10, wdt=m.kick_gap[0] / 10,
+                main_at=m.main_at, uart={k: sorted(set(bytes(v[sent.get(k, 0):]).split(b'\xd2')[1:-1])) for k, v in m.uart_tx.items() if k != 5})
+
+
+def reaction(job):
+    """ms from a Ka signal in the air until the finished alert is on the panel"""
+    image, im, meter = job
+    m = boot(image, {})
+    m.signal('Ka', 0x60, 'front', 34712)
+    t0 = m.t
+    while m.t - t0 < 20000 and not m.fault:
+        m.run(1)
+        if m.oled.fb.any() and rd(m, 0x20000349, 'B') == 2 and (m.t - t0) % 10 == 0:
+            st = {n: rd(m, a, f) for n, a, f in STATE}
+            if st['type'] == 7 and not check_alert(im, st, m.oled.fb, meter):
+                return (m.t - t0) / 10
+    return None
+
+
+# ---- finding things in a picture -------------------------------------------------------------------
+LABEL = {5: 0x1fd9a, 6: 0x1fd4a, 7: 0x1fcfa, 8: 0x1fdea, 10: 0x1fe3a, 11: 0x1fe8a, 12: 0x1feda}
+LUM = np.array((.55, .77, .33))
+
+
+def bits(im, a, w, h):
+    rb = (w + 7) // 8
+    return np.unpackbits(np.frombuffer(im[a:a + rb * h], np.uint8)).reshape(h, rb * 8)[:, :w].astype(bool)
+
+
+def ring(mask):
+    """the pixels right next to the shape, inside its own box"""
+    m = np.pad(mask, 1)
+    return (m[:-2, 1:-1] | m[2:, 1:-1] | m[1:-1, :-2] | m[1:-1, 2:]) & ~mask
+
+
+def find(fb, mask):
+    """Is this shape somewhere in the picture, in one single colour that clearly differs from the pixels around it?"""
+    h, w = mask.shape
+    if h > E.H or w > E.W:
+        return False
+    on, off = np.argwhere(mask), np.argwhere(ring(mask))
+    y, x = (g.ravel() for g in np.mgrid[:E.H - h + 1, :E.W - w + 1])
+    ink = fb[y + on[0][0], x + on[0][1]]
+    for k in range(max(len(on), len(off))):
+        ok = np.ones(len(y), bool)
+        if k < len(on):
+            ok &= fb[y + on[k][0], x + on[k][1]] == ink
+        if k < len(off):
+            ok &= fb[y + off[k][0], x + off[k][1]] != ink
+        y, x, ink = y[ok], x[ok], ink[ok]
+        if not len(y):
+            return False
+    for yy, xx, c in zip(y, x, ink):
+        around = E.rgb(fb[yy:yy + h, xx:xx + w])[ring(mask)].astype(float)
+        ink_rgb = E.rgb(np.array([[c]], np.uint16))[0, 0].astype(float)
+        if (((around - ink_rgb) * LUM) ** 2).sum(1).mean() ** .5 > 45:
+            return True
+    return False
+
+
+@functools.lru_cache(None)
+def small(text, size=1):
+    """`text` in the kit's 5x7 letters, exactly as text() spaces it"""
+    m = np.hstack([np.pad(art.glyph(c), ((0, 0), (0, 1)))[:, :4 if c in ' .:' else 6] for c in text])[:, :-1]
+    return np.kron(m, np.ones((size, size), bool))
+
+
+def stock_text(im, font, text):
+    """`text` in one of the fonts inside the firmware, as stock_text() draws it; None if the font lacks a letter"""
+    at, first, last, stride, w, h, k = {1: (0x2d379, 0x2d, 0x39, 33, 16, 16, 1), 2: (0x2bd92, 0x28, 0x39, 14, 8, 13, 2), 9: (0x2c024, 0x20, 0x7a, 49, 16, 24, 1)}[font]
+    out, x = np.zeros((h * k, 400), bool), 0
+    for c in text:
+        if not first <= ord(c) <= last:
+            return None
+        q = at + (ord(c) - first) * stride
+        g = np.kron(bits(im, q + 1, w, h), np.ones((k, k), bool))
+        if font == 9:
+            g = g | np.pad(g, ((0, 0), (1, 0)))[:, :-1]
+        out[:, x:x + g.shape[1]] |= g
+        x += 6 * k if c == '.' else (im[q] + 1) * k + (font == 9)
+    cols = np.nonzero(out.any(0))[0]
+    return out[:, :cols[-1] + 1] if len(cols) else None
+
+
+def has_text(im, fb, text):
+    return any(find(fb, small(text, s)) for s in (1, 2, 3)) or any(m is not None and find(fb, m) for m in (stock_text(im, f, text) for f in (1, 2, 9)))
+
+
+def arrow_mask(d):
+    a = art.Art(0)
+    art.common(a, {})
+    r = struct.unpack_from('<15I', a.b, a.names['ARROWS'] + (d - 1) * 60)
+    return np.array([[v >> (31 - i) & 1 for i in range(17)] for v in r], bool)
+
+
+def check_alert(im, st, fb, meter):
+    points, off = meter
+    bad = []
+    if not (find(fb, bits(im, LABEL[st['type']], 32, 20)) or has_text(im, fb, art.BANDS[st['type'] - 5])):
+        bad.append('band %s not found (use stock_band() or band_text())' % art.BANDS[st['type'] - 5])
+    if st['type'] < 11:
+        f = '%.3f' % (min(st['freq'], 99999) / 1000)
+        if not has_text(im, fb, f):
+            bad.append('frequency %s not found (use num(freq_mhz(), 3))' % f)
+    lit = [int(fb[y, x]) != off for x, y in points]
+    if lit != [i < max(st['level'], 1) for i in range(8)]:
+        bad.append('signal bars %s, should be %d lit (METER_POINTS / METER_OFF in theme.py)' % (''.join('.#'[v] for v in lit), max(st['level'], 1)))
+    if not (find(fb, arrow_mask(st['dir'])) or has_text(im, fb, art.DIRECTIONS[st['dir'] - 1])):
+        bad.append('direction %s not found (use arrow() or direction_text())' % art.DIRECTIONS[st['dir'] - 1])
+    return bad + status(im, st, fb)
+
+
+def status(im, st, fb):
+    want = art.STATUS[min(st['icon'], 9)] if st['icon'] > 1 else None
+    if want and not has_text(im, fb, want):
+        return ['status "%s" not found (use muted() and status_text())' % want]
+    if not want and find(fb, small('MUTED')):
+        return ['says MUTED although it is not']
+    return []
+
+
+def check_home(im, st, fb):
+    """returns (must fix, good to have)"""
+    hint, g, k = [], st['gps'], st['box']
+    fix = g[0] == 1
+    text = ''
+    if k == 4:
+        text = '%.1f' % (st['volt'] / 10)
+    elif k in (6, 7):
+        text = str(g[4]) if fix else ''
+    elif k in (2, 3):
+        text = ('-' if g[8] == 1 else '') + str(g[6] | g[7] << 8) if fix else ''
+    elif k in (5, 8) and fix:
+        text = art.COMPASS[g[3]]
+    if text and not has_text(im, fb, text):
+        hint.append('home screen does not show the value the owner chose in the menu (box_text()), here ' + text)
+    if fix and not has_text(im, fb, '%d:%02d %s' % ((g[1] % 12) or 12, g[2], 'AM' if g[1] < 12 else 'PM')):
+        hint.append('home screen does not show the time (clock_text())')
+    return status(im, st, fb), hint
+
+
+def check_laser(im, st, fb):
+    hint = []
+    if st['names'] and st['gun'] < 21 and not has_text(im, fb, art.GUNS[st['gun']]):
+        hint.append('laser screen does not show the gun name (gun_text()), here ' + art.GUNS[st['gun']])
+    return ([] if has_text(im, fb, 'LASER') else ['the word LASER not found (S_LASER)']) + status(im, st, fb), hint
+
+
+# ---- comparing --------------------------------------------------------------------------------------
+def steady(ev):
+    """the states that lasted more than 30 ms (shorter ones may fall between two samples)"""
+    out = []
+    for (t, s), nxt in zip(ev, [t for t, _ in ev[1:]] + [1e9]):
+        if nxt - t > 30 and (not out or out[-1][1] != s):
+            out.append((t, s))
+    return out
+
+
+def beeps(voice):
+    out = []
+    for _, v in voice:
+        if out and out[-1][0] == v:
+            out[-1][1] += 1
+        else:
+            out.append([v, 1])
+    return out
+
+
+def compare(job):
+    """Returns (problems, hints, screens checked)."""
+    im, a, b, meter = job                       # a = stock run, b = theme run
+    for r in (a, b):
+        if 'error' in r:
+            return ['%s: %s' % (r['which'], r['error'])], [], 0
+    bad, hints, n = [], set(), 0
+    if b['fault'] or b['bad'] or b['oob']:
+        bad.append('crash or stray access: %s %s, %d pixels outside the screen' % (b['fault'], b['bad'], b['oob']))
+    ea, eb = steady(a['events']), steady(b['events'])
+    va, vb = [e[1] for e in ea], [e[1] for e in eb]
+    if va != vb:
+        k = next((i for i, (p, q) in enumerate(zip(va, vb)) if p != q), min(len(va), len(vb)))
+        bad.append('radar decisions differ at change %d of %d/%d: %s | %s' % (k, len(va), len(vb), ea[k:k + 2], eb[k:k + 2]))
+    if [v for _, v in a['radar']] != [v for _, v in b['radar']]:
+        bad.append('radar processor data differs')
+    for k in ('settings', 'uart'):
+        if a[k] != b[k]:
+            bad.append(k + ' data differs')
+    ba, bb = beeps(a['voice']), beeps(b['voice'])
+    if [v for v, _ in ba] != [v for v, _ in bb] or any(abs(p[1] - q[1]) > 1 + p[1] // 40 for p, q in zip(ba, bb)):
+        bad.append('voice prompts differ: %s | %s' % (ba, bb))
+    if b['spare'] < 600:
+        bad.append('only %d bytes of stack left: theme functions are nested too deeply' % b['spare'])
+    # where stock itself stalls (it waits for the voice chip), one slice of our picture comes on top
+    if b['loop'] > max(a['loop'], 44) + (25 if a['loop'] > 100 else 15):
+        bad.append('main loop held up for %.0f ms (stock %.0f): theme_row() or a frame is too slow' % (b['loop'], a['loop']))
+    if b['main_at'] and a['main_at'] and b['main_at'] > a['main_at'] + 2000:
+        bad.append('the radar starts %.1f s later than with stock: the start-up pictures are too slow or too many' % ((b['main_at'] - a['main_at']) / 1000))
+    if b['wdt'] > 200:
+        bad.append('watchdog waited %.0f ms (resets at about %d)' % (b['wdt'], E.WDT_MS))
+    for (act, args, what, pa, _), (_, _, _, pb, moves) in zip(a['shots'], b['shots']):
+        if not what:
+            continue
+        n += 1
+        tries = []
+        for (st, fa), (_, fb) in zip(pa, pb):
+            same, hint = (fa == fb).all(), []
+            if what == 'same':
+                p = [] if same else ['this screen belongs to stock, but %d pixels differ' % (fa != fb).sum()]
+            elif same and what == 'any':
+                p = []
+            elif st['type'] in LABEL and st['screen'] == 2 and st['flags'] and what in ('alert', 'any'):
+                p = check_alert(im, st, fb, meter)
+            elif st['type'] == 4 and st['flags'] == 8 and what in ('laser', 'any'):
+                p, hint = check_laser(im, st, fb)
+            elif st['screen'] == 1 and what in ('home', 'any'):
+                p, hint = check_home(im, st, fb)
+                if what == 'home' and act == 'quiet' and st['main'] == 1 and moves < 2:
+                    hint.append('nothing moves on the home screen, although the owner chose "Scan" (wants_scan(), heartbeat())')
+            else:
+                p = ['expected %s, stock shows something else (%s)' % (what, st)]
+            tries.append((p, hint))
+        p, hint = min(tries, key=lambda t: (len(t[0]), len(t[1])))
+        bad += ['%s %s: %s' % (act, args, v) for v in p]
+        hints |= set(hint)
+    return bad, sorted(hints), n
+
+
+def stock_cache(root, stock_image, scen):
+    src = inspect.getsource(run_) + inspect.getsource(boot) + repr((STATE, ENGINE_END)) + Path(E.__file__).read_text(encoding='utf-8')
+    return root / 'build' / 'stock_runs.pkl', {n: hashlib.sha256(repr(s).encode() + src.encode() + stock_image).hexdigest() for n, s in scen.items()}
+
+
+def check(root, stock_image, image, theme, quick=False, say=print):
+    """Returns (ok, report lines)."""
+    t0 = time.time()
+    meter = [tuple(p) for p in getattr(theme, 'METER_POINTS', [])], art.c565(getattr(theme, 'METER_OFF', (0, 0, 0)))
+    if len(meter[0]) != 8 or not all(0 <= x < 176 and 0 <= y < 60 for x, y in meter[0]):
+        return False, ['FAIL theme.py needs METER_POINTS: 8 (x, y) points, one inside each signal bar, and METER_OFF: the colour of an unlit bar']
+    scen = scenarios(quick)
+    path, key = stock_cache(root, stock_image, scen)
+    try:
+        cache = pickle.loads(path.read_bytes())           # our own results from an earlier run; stock never changes
+    except (OSError, pickle.PickleError, EOFError):
+        cache = {}
+    jobs = [(image, 'theme', n, scen[n]) for n in scen] + [(stock_image, 'stock', n, scen[n]) for n in scen if key[n] not in cache]
+    jobs.sort(key=lambda j: -sum(s[2] for s in j[3][1]))
+    res, lines, fails, hints, total = {}, [], 0, set(), 0
+    with ProcessPoolExecutor(max(1, min(14, (os.cpu_count() or 2) - 1))) as ex:
+        quickest = ex.submit(reaction, (image, stock_image, meter))
+        for r in ex.map(run, jobs):
+            res[r['name'], r['which']] = r
+            if r['which'] == 'stock' and 'error' not in r:
+                cache[key[r['name']]] = r
+        path.parent.mkdir(exist_ok=True)
+        part = path.with_suffix('.%d' % os.getpid())
+        part.write_bytes(pickle.dumps(cache))
+        os.replace(part, path)
+        res.update({(n, 'stock'): cache[key[n]] for n in scen if key[n] in cache})
+        for n, (bad, hint, checked) in zip(scen, ex.map(compare, [(stock_image, res[n, 'stock'], res[n, 'theme'], meter) for n in scen])):
+            fails += bool(bad)
+            total += checked
+            hints |= set(hint)
+            lines.append('%-4s %-24s %2d screens' % ('FAIL' if bad else 'ok', n, checked))
+            lines += ['       ' + b[:900] for b in bad[:4]] + (['       ... and %d more' % (len(bad) - 4)] if len(bad) > 4 else [])
+        react = quickest.result()
+    ok = lambda w, k: [r[k] for (n, q), r in res.items() if q == w and k in r]  # noqa: E731
+    if react is None or react > 150:
+        fails += 1
+        lines.append('FAIL the alert screen takes %s to appear' % ('forever' if react is None else '%.0f ms' % react))
+    if ok('theme', 'main_at') and all(ok('theme', 'main_at')) and ok('stock', 'main_at'):
+        lines.append('from signal to finished alert: %s ms (stock: about 50). Start-up: %.1f s, stock %.1f s. Slowest main loop: %.0f ms, stock %.0f. Stack left: %d bytes.'
+                     % (react, min(ok('theme', 'main_at')) / 1000, min(ok('stock', 'main_at')) / 1000, *(max([v for v in ok(w, 'loop') if v < 1000] or [0]) for w in ('theme', 'stock')), min(ok('theme', 'spare'))))
+    lines += ['note ' + h for h in sorted(hints)][:8]
+    lines.append('%s: %d scenarios, %d problems, %d screens checked, %.0f s' % ('FAIL' if fails else 'PASS', len(scen), fails, total, time.time() - t0))
+    return not fails, lines
