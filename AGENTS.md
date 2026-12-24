@@ -10,7 +10,8 @@ then `docs/ENGINE.md` before you write a theme. Talk to the owner in plain words
 2. **Only the official file.** Build from Uniden's unmodified v1.53. `kit.py setup` checks that. Never use modified or paid firmware.
 3. **An alert must stay honest.** Every radar alert shows the band, the full frequency, the direction, the signal strength and the mute state,
    readable at a glance. Never hide, delay, invent or soften one. The checker enforces this. Don't weaken the checker to make a theme pass.
-4. **The owner flashes, not you.** Never run Uniden's update tool. Before they flash, tell them the risk (below) in your own words.
+4. **The owner flashes, not you.** Never run Uniden's update tool. Before they flash, tell them the risk (below) in your own words
+   and show them the "Use this at your own risk" and "Tested on one detector only" paragraphs from `README.md`, unchanged.
 5. **Share nothing of Uniden's.** Never commit, upload or paste firmware, anything in `firmware/`, `build/` or `out/`, or a finished `.bin`.
 6. **Ask before you download or install** anything, and say what it is. The owner downloads the firmware from Uniden; don't look for it elsewhere.
 7. **Art needs permission.** Draw your own or use pictures the owner may use. If they want a brand logo or a film character, that is for their own
@@ -66,6 +67,8 @@ This runs the full comparison with the original firmware. It takes a few minutes
 Give the owner `docs/FLASHING.md` and walk them through it. Tell them plainly:
 
 - It has been tested in an emulator, which is not the detector. Real colours and speed can differ a little.
+- They flash at their own risk; the authors of this kit are not responsible for a bricked detector, a missed alert, a ticket or anything else.
+- This was tested on one R7 only (firmware 153.150.127, Nuvoton display chip). Nobody knows yet how other units behave.
 - Flashing modified firmware can leave the detector unusable. Recovery Mode usually rescues a failed update, but that isn't guaranteed.
 - The radar starts later than on the original firmware, by the length of the start-up animation. `build` prints both times ("Start-up"); tell them the difference.
 - How to go back: flash Uniden's original file the same way.

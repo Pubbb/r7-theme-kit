@@ -88,6 +88,12 @@ def new(a):
     return 0
 
 
+RISK = '''USE AT YOUR OWN RISK. Flashing this can leave your detector unusable. You alone are responsible for what you flash and
+how you use it; the authors are not responsible for bricked detectors, missed alerts, tickets or any other loss.
+This method was tested on one detector only: a Uniden R7 with firmware 153.150.127 and the Nuvoton display chip.
+Your theme itself has only been tested in an emulator.'''
+
+
 def make(name):
     import build as B
     import r7emu as E
@@ -135,9 +141,9 @@ def build(a):
     p = OUT / ('R7_v153_%s_%s.bin' % (a.theme, time.strftime('%Y%m%d_%H%M%S')))
     p.write_bytes(out)
     p.with_suffix('.txt').write_text('\n'.join(['theme:   ' + a.theme, 'made from: ' + B.stock_file()[0].name, 'sha256:  ' + hashlib.sha256(out).hexdigest(),
-                                                'size:    %d bytes' % len(out), '%d stock bytes changed in %d places' % (info['changed'], info['places']), ''] + lines) + '\n')
+                                                'size:    %d bytes' % len(out), '%d stock bytes changed in %d places' % (info['changed'], info['places']), '', RISK, ''] + lines) + '\n')
     print('\n'.join(x for x in lines if not x.startswith('ok ')))
-    print('\nReady to flash: %s\nRead docs/FLASHING.md first. This file contains Uniden\'s firmware: keep it to yourself and share themes/%s instead.' % (p, a.theme))
+    print('\nReady to flash: %s\n\n%s\n\nRead docs/FLASHING.md first. This file contains Uniden\'s firmware: keep it to yourself and share themes/%s instead.' % (p, RISK, a.theme))
     return 0
 
 

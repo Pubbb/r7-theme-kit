@@ -11,10 +11,18 @@ That is the example theme, `night_grid`. All of its art is made by code in this 
 **What it doesn't include:** any Uniden firmware, code or pictures. You download the official update yourself, and the kit changes a copy of it on your computer.
 
 > **Read this before you flash anything**
+>
+> **Use this at your own risk.** You alone are responsible for what you flash and how you use it. The authors and contributors are not
+> responsible for bricked or damaged detectors, lost settings, voided warranties, missed or false alerts, speeding tickets, accidents,
+> legal trouble or any other loss.
+>
+> **Tested on one detector only:** a Uniden R7 with firmware v1.53 (153.150.127) and the Nuvoton display chip. A theme built with this method
+> shows correctly on it; it hasn't been tested on the road. The example theme and this version of the kit have only run in an emulator.
+> No other R7, model or firmware version has been tested.
+>
 > - This is unofficial. It isn't made, approved or supported by Uniden, and it may void your warranty.
 > - Flashing modified firmware can leave the detector unusable. Uniden's tool has a Recovery Mode that usually rescues a failed
 >   update, but we don't know of a test on an R7 with a badly broken theme. If you can't accept losing the detector, stop at the preview.
-> - A theme built with this method runs on one real R7. The example here, and this version of the kit, have only run in the emulator.
 > - Radar detectors are illegal in some places, and so is changing firmware. Check the rules where you live.
 > - Don't look at the animation while you drive. The sounds still tell you everything.
 
@@ -78,7 +86,8 @@ A theme is two files: `theme.py` (colours, pictures, texts) and `theme.rs` (what
 
 The kit works with the **R7** and firmware **v1.53**, and refuses anything else, because it depends on exact locations inside that version.
 If Uniden releases a new version, those have to be found again ([docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)).
-Some R7s may have a different display chip. On those a theme should simply not show up; this hasn't been tried.
+It was tested on one R7 with firmware 153.150.127 (the Update Tool shows this number) and the Nuvoton display chip.
+Uniden's update also holds a display program for another chip, so some R7s may have that one. On those a theme should simply not show up, but nobody has tried it.
 
 ## Sharing
 
