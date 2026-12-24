@@ -5,6 +5,7 @@ Must hold in every scenario:
   * everything sent to the radar processor, every voice prompt and the saved settings are the same
   * alert screens show what STOCK decided: band, full frequency, direction, signal strength, mute state
   * screens a theme does not own (menus, popups, camera alerts, dark mode) are pixel-identical to stock
+  * the start-up self test has the same steps, voice, length and skip button
   * no crash, no stray memory access, enough stack left, and the main loop is not slowed down
 """
 import functools
@@ -26,8 +27,12 @@ MUTE_KEY = 0x4860
 STATE = (('flags', 0x20000030, 'H'), ('type', 0x20000abc, 'B'), ('level', 0x20000ac0, 'B'), ('dir', 0x20000ac8, 'B'), ('freq', 0x20000ac4, 'I'),
          ('mute', 0x2000036d, 'B'), ('m2', 0x2000036e, 'B'), ('m3', 0x2000036f, 'B'), ('icon', 0x200001e2, 'B'), ('screen', 0x20000349, 'B'),
          ('pop1', 0x2000004d, 'B'), ('pop2', 0x20000050, 'B'), ('dark', 0x2000036c, 'B'))
-ENGINE_END, STACK_TOP = 0x200017b0, 0x20001ef8      # the engine's memory lies below the stack
+ENGINE_END, STACK_TOP = 0x200017c0, 0x20001ef8      # the engine's memory lies below the stack
 FILL = 0xA5C3
+# the start-up self test runs before the main loop, so it has its own comparison: name -> (settings, press a button after ms)
+SELF_TEST, SELF_TEST_OVER, DRAW_ALERT = 0x50e4, 0x508c, 0x90d4
+SELF_TESTS = {'self test': ({}, None), 'self test, skipped at K': ({}, 3300), 'self test, skipped at title': ({}, 700), 'self test, skipped at laser': ({}, 6150),
+              'self test, other left box': ({1: 0}, None), 'self test, noise in memory': ({'noise': 1}, None)}
 
 
 def scenarios(quick=False):
@@ -162,6 +167,66 @@ def reaction(job):
             if st['type'] == 7 and not check_alert(im, st, m.oled.fb, meter):
                 return (m.t - t0) / 10
     return None
+
+
+def selftest(job):
+    """Records what stock asks to be drawn, and the picture on the panel when each step ends."""
+    image, which, name = job
+    pokes, press = SELF_TESTS[name]
+    m = E.R7(image, pokes={0xc8: 1, 0xd1: 1, **{k: v for k, v in pokes.items() if k != 'noise'}})
+    if 'noise' in pokes:                        # memory holds anything after power-on
+        m.uc.mem_write(0x20000000, np.random.default_rng(1).integers(0, 256, E.RAM, np.uint8).tobytes())
+    began, over, steps = [], [], []
+    regs = (E.A.UC_ARM_REG_R0, E.A.UC_ARM_REG_R1, E.A.UC_ARM_REG_R2, E.A.UC_ARM_REG_R3)
+
+    def drawn(uc, *_):
+        if not over:
+            steps.append([m.t, [uc.reg_read(r) & 0xFFFFFFFF for r in regs], None])
+    for a, fn in ((SELF_TEST, lambda *_: began.append(m.t)), (SELF_TEST_OVER, lambda *_: over.append(m.t)), (DRAW_ALERT, drawn)):
+        m.uc.hook_add(E.UC_HOOK_CODE, fn, begin=a, end=a)
+    low = 1 << 32
+    while m.main_at is None and not m.fault and m.t < 150000:
+        if press and began:
+            m.pins[E.MENU] = int(not press <= (m.t - began[0]) / 10 < press + 150)
+        m.run(1)
+        low = min(low, m.uc.reg_read(E.A.UC_ARM_REG_SP))
+        if steps and not over:
+            steps[-1][2] = m.oled.fb.copy() if m.t - steps[-1][0] > 300 else None
+    if not began or not over:
+        return dict(which=which, error='the self test did not run to its end: %s' % m.fault)
+    m.run(1500)
+    t0 = began[0]
+    return dict(which=which, fault=m.fault, bad=m.bad[:2], oob=m.oled.oob, steps=[((t - t0) / 10, a, f) for t, a, f in steps], length=(over[0] - t0) / 10,
+                spare=low - ENGINE_END, voice=[(t - t0 / 10, v) for t, v in m.voice if t * 10 >= t0], radar=list(m.dsp.log), settings=bytes(m.ee.mem))
+
+
+def compare_selftest(job):
+    im, a, b, meter = job
+    for r in (a, b):
+        if 'error' in r:
+            return ['%s: %s' % (r['which'], r['error'])], [], 0
+    bad, hints, n = [], set(), 0
+    if b['fault'] or b['bad'] or b['oob']:
+        bad.append('crash or stray access: %s %s, %d pixels outside the screen' % (b['fault'], b['bad'], b['oob']))
+    if [s[1] for s in a['steps']] != [s[1] for s in b['steps']] or [v for _, v in a['voice']] != [v for _, v in b['voice']]:
+        bad.append('steps or voice prompts differ')
+    lag = max([abs(x[0] - y[0]) for k in ('steps', 'voice') for x, y in zip(a[k], b[k])] + [abs(a['length'] - b['length'])])
+    if lag > 80:
+        bad.append('timing differs by %.0f ms: a frame takes too long to paint' % lag)
+    if a['radar'] != b['radar'] or a['settings'] != b['settings']:
+        bad.append('data sent to other chips differs')
+    if b['spare'] < 600:
+        bad.append('only %d bytes of stack left' % b['spare'])
+    for (t, arg, fb), nxt in zip(b['steps'], b['steps'][1:] + [(0, None, None)]):
+        if arg == nxt[1] or fb is None:         # stock asks for each first strength twice in a row
+            continue
+        n += 1
+        typ, freq, level, d = arg
+        p = check_alert(im, dict(type=typ, level=level, dir=d, freq=freq, icon=1), fb, meter) if typ != 4 else [] if has_text(im, fb, 'LASER') else ['LASER not found']
+        bad += ['at %.0f ms: %s' % (t, x) for x in p]
+        if not has_text(im, fb, 'SELF TEST'):
+            hints.add('sample alerts in the self test look like real ones: show S_SELFTEST while testing()')
+    return bad, sorted(hints), n
 
 
 # ---- finding things in a picture -------------------------------------------------------------------
@@ -391,9 +456,11 @@ def check(root, stock_image, image, theme, quick=False, say=print):
         cache = {}
     jobs = [(image, 'theme', n, scen[n]) for n in scen] + [(stock_image, 'stock', n, scen[n]) for n in scen if key[n] not in cache]
     jobs.sort(key=lambda j: -sum(s[2] for s in j[3][1]))
+    names = list(SELF_TESTS)[:2 if quick else None]
     res, lines, fails, hints, total = {}, [], 0, set(), 0
     with ProcessPoolExecutor(max(1, min(14, (os.cpu_count() or 2) - 1))) as ex:
         quickest = ex.submit(reaction, (image, stock_image, meter))
+        selfs = [[ex.submit(selftest, (im, w, n)) for im, w in ((stock_image, 'stock'), (image, 'theme'))] for n in names]
         for r in ex.map(run, jobs):
             res[r['name'], r['which']] = r
             if r['which'] == 'stock' and 'error' not in r:
@@ -403,11 +470,13 @@ def check(root, stock_image, image, theme, quick=False, say=print):
         part.write_bytes(pickle.dumps(cache))
         os.replace(part, path)
         res.update({(n, 'stock'): cache[key[n]] for n in scen if key[n] in cache})
-        for n, (bad, hint, checked) in zip(scen, ex.map(compare, [(stock_image, res[n, 'stock'], res[n, 'theme'], meter) for n in scen])):
+        both = [(stock_image, res[n, 'stock'], res[n, 'theme'], meter) for n in scen]
+        tests = [(stock_image, *(f.result() for f in fs), meter) for fs in selfs]
+        for n, (bad, hint, checked) in zip([*scen, *names], [*ex.map(compare, both), *ex.map(compare_selftest, tests)]):
             fails += bool(bad)
             total += checked
             hints |= set(hint)
-            lines.append('%-4s %-24s %2d screens' % ('FAIL' if bad else 'ok', n, checked))
+            lines.append('%-4s %-28s %2d screens' % ('FAIL' if bad else 'ok', n, checked))
             lines += ['       ' + b[:900] for b in bad[:4]] + (['       ... and %d more' % (len(bad) - 4)] if len(bad) > 4 else [])
         react = quickest.result()
     ok = lambda w, k: [r[k] for (n, q), r in res.items() if q == w and k in r]  # noqa: E731
@@ -418,5 +487,5 @@ def check(root, stock_image, image, theme, quick=False, say=print):
         lines.append('from signal to finished alert: %s ms (stock: about 50). Start-up: %.1f s, stock %.1f s. Slowest main loop: %.0f ms, stock %.0f. Stack left: %d bytes.'
                      % (react, min(ok('theme', 'main_at')) / 1000, min(ok('stock', 'main_at')) / 1000, *(max([v for v in ok(w, 'loop') if v < 1000] or [0]) for w in ('theme', 'stock')), min(ok('theme', 'spare'))))
     lines += ['note ' + h for h in sorted(hints)][:8]
-    lines.append('%s: %d scenarios, %d problems, %d screens checked, %.0f s' % ('FAIL' if fails else 'PASS', len(scen), fails, total, time.time() - t0))
+    lines.append('%s: %d scenarios, %d problems, %d screens checked, %.0f s' % ('FAIL' if fails else 'PASS', len(scen) + len(names), fails, total, time.time() - t0))
     return not fails, lines

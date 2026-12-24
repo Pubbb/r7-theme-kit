@@ -7,6 +7,7 @@
 //   fn theme_home(t: i32)    the idle screen         t counts up once per frame
 //   fn theme_alert(t: i32)   a radar alert
 //   fn theme_laser(t: i32)   a laser alert
+//   fn theme_selftest(t: i32)  title of the start-up self test, t = 0 .. 23; its sample alerts use the two above
 //   fn theme_row(y: i32)     paint line y (0 .. 59) of the frame prepared by one of the above
 //
 // Only divide by constants, and don't index arrays: put tables in theme.py and read them with r8/r16/g.
@@ -15,6 +16,7 @@
 // A part of the stack area that stock never reaches (it uses about 500 of 4096 bytes).
 const ST: u32 = 0x20001200; // byte 0: stock drawing is silenced while this is set (see kit/build.py)
 const PREV: u32 = ST + 1;
+const TEST: u32 = ST + 2; // 1 while the start-up self test runs
 const NEXT: u32 = ST + 4; // next line to paint; 60 = frame finished
 const TIME: u32 = ST + 8;
 const LAST: u32 = ST + 12;
@@ -23,12 +25,14 @@ const NITEM: u32 = ST + 20;
 const KIND: u32 = ST + 24;
 const NBOX: u32 = ST + 28;
 const NSPR: u32 = ST + 32;
+const VAL: u32 = ST + 36; // self test: number for the left-hand box
 const SLOTS: u32 = ST + 0x28; // 16 numbers for the theme
 const STR: u32 = ST + 0x70; // 32 bytes for building numbers
 const ROW: u32 = ST + 0xA0; // 176 pixels, RGB565
 const SPRS: u32 = ST + 0x200;
 const BOXES: u32 = ST + 0x248;
 const ITEMS: u32 = ST + 0x368;
+const DEMO: u32 = ST + 0x5A8; // self test: a sample alert, laid out like CUR
 const MAXSPR: i32 = 6;
 const MAXBOX: i32 = 24;
 const MAXITEM: i32 = 48; // characters and symbols
@@ -37,6 +41,7 @@ const BOOT: i32 = 1;
 const HOME: i32 = 2;
 const ALERT: i32 = 3;
 const LASER: i32 = 4;
+const SELFTEST: i32 = 5;
 const SLICE: i32 = 15; // lines per main-loop pass
 
 const GPS: u32 = 0x200005be;
@@ -60,27 +65,32 @@ const CUR: u32 = 0x20000abc; // the alert stock is showing: type, level, frequen
 /// theme variables, i = 0 .. 15. They keep their value from frame to frame.
 fn v(i: i32) -> i32 { g(SLOTS + ((i & 15) as u32) * 4) }
 fn set(i: i32, x: i32) { s(SLOTS + ((i & 15) as u32) * 4, x) }
-/// which screen this frame is: BOOT, HOME, ALERT or LASER
+/// which screen this frame is: BOOT, HOME, ALERT, LASER or SELFTEST
 fn kind() -> i32 { g(KIND) }
 
 // ---- what stock knows (read only) ----------------------------------------------------------------
+/// true while the start-up self test shows sample alerts: all functions below then give the sample's values
+fn testing() -> bool { r8(TEST) == 1 }
+#[inline(always)] fn cur() -> u32 { if testing() { DEMO } else { CUR } }
 /// 0 X, 1 K, 2 Ka, 3 POP, 5 MRCD, 6 RT3, 7 RT4 (photo radar)
-fn band() -> i32 { r8(CUR) - 5 }
+fn band() -> i32 { r8(cur()) - 5 }
 /// signal strength 1 .. 8. Stock also keeps one bar lit while a lost signal fades out.
-fn level() -> i32 { max(1, min(r8(CUR + 4), 8)) }
+fn level() -> i32 { max(1, min(r8(cur() + 4), 8)) }
 /// 1 ahead, 2 behind, 3 beside
-fn direction() -> i32 { r8(CUR + 12) }
-fn freq_mhz() -> i32 { min(g(CUR + 8), 99999) }
+fn direction() -> i32 { r8(cur() + 12) }
+fn freq_mhz() -> i32 { min(g(cur() + 8), 99999) }
 /// is a status such as "muted" active? Then show status_text().
 fn muted() -> bool { r8(0x200001e2) > 1 }
 fn status_text() -> u32 { g(S_STATUS + (min(r8(0x200001e2), 9) as u32) * 4) as u32 }
-/// laser gun name, or empty when unknown or switched off by the owner
+/// laser gun name, or empty when unknown or switched off by the owner. In the self test: "SELF TEST"
 fn gun_text() -> u32 {
+    if testing() { return S_SELFTEST; }
     let id = r8(0x20000036);
     if r8(CFG + 0xa) != 1 && id < 21 { GUNS + (id as u32) * 12 } else { S_NONE }
 }
 /// other signals received at the same time, i = 0 .. 2: (band 0-2 or -1 for none, direction 1-3)
 fn other(i: i32) -> (i32, i32) {
+    if testing() { return (-1, 0); }
     let q = 0x2000088c + (i as u32) * 8;
     let b = r8(q);
     let t = r8(CUR);
@@ -107,6 +117,10 @@ fn box_kind() -> i32 { let k = r8(0x200001e0); if k == 5 || k == 8 { 2 } else if
 /// that value and its unit, as text
 fn box_text() -> (u32, u32) {
     let k = r8(0x200001e0);
+    if testing() {
+        if k == 5 { return (heading_text(g(VAL) & 7), S_NONE); }
+        return (num(g(VAL), if k == 4 { 1 } else { 0 }), if k == 4 { S_V } else if k == 6 { S_MPH } else { S_FT });
+    }
     let fix = gps_fix();
     if k == 4 { return (num(r8(0x20000022), 1), S_V); }
     if k == 6 || k == 7 { return (if fix { num(r8(GPS + 4), 0) } else { S_DASH }, if k == 6 { S_MPH } else { S_KMH }); }
@@ -312,7 +326,7 @@ fn stock_text(font: i32, a: u32, x: i32, y: i32, c: i32) -> i32 {
 fn stock_band(x: i32, y: i32, c: i32) { item(3, g(LABELS + (band() as u32) * 4) as u32, x, y, c, true); }
 /// photo radar has no frequency; stock shows this 48x13 label instead
 fn photo_label(x: i32, y: i32, c: i32) { item(6, 0x1ff54, x, y, c, true); item(7, 0x1ff54, x + 32, y, c, true); }
-fn has_freq() -> bool { r8(CUR) < 11 }
+fn has_freq() -> bool { r8(cur()) < 11 }
 /// 17x15 arrow, d = 1 ahead (up), 2 behind (down), 3 beside
 fn arrow(d: i32, x: i32, y: i32, c: i32) { if d >= 1 && d <= 3 { item(4, ARROWS + ((d - 1) as u32) * 60, x, y, c, true); } }
 /// the same in 5x3
@@ -397,11 +411,36 @@ fn paint(y0: i32, y1: i32) {
 }
 #[no_mangle]
 pub extern "C" fn boot_frame(t: i32) {
-    if t == 0 { let mut i = 0; while i < 16 { set(i, 0); i += 1; } }
+    if t == 0 { w8(TEST, 0); let mut i = 0; while i < 16 { set(i, 0); i += 1; } }
     s(TIME, t);
     begin(BOOT);
     theme_boot(t);
     paint(0, 60);
+}
+/// Around stock's self test: silence its drawing (1), or give the panel back (0)
+#[no_mangle]
+pub extern "C" fn test_switch(on: i32) {
+    w8(TEST, on);
+    w8(ST, on);
+    s(TIME, 0);
+}
+/// In place of each wait inside the self test: paint a picture, return how much of the wait is left (ms).
+/// step 0 = title, 1-4 = X, K, Ka, laser; sub 0-2 = the three strengths; val = number for the left-hand box
+#[no_mangle]
+pub extern "C" fn test_wait(ms: i32, step: i32, sub: i32, val: i32) -> i32 {
+    let t0 = now();
+    let t = g(TIME);
+    s(VAL, val);
+    w8(DEMO, if step == 4 { 4 } else { 4 + step });
+    w8(DEMO + 4, if sub == 0 { 1 } else if sub == 1 { 3 } else { 8 });
+    s(DEMO + 8, if step == 1 { 10520 } else if step == 2 { 24150 } else { 34700 });
+    w8(DEMO + 12, step);
+    if step == 0 { begin(SELFTEST); theme_selftest(t); }
+    else if step == 4 { begin(LASER); theme_laser(t); }
+    else { begin(ALERT); theme_alert(t); }
+    paint(0, 60);
+    s(TIME, t + 1);
+    max(1, ms - ((now() - t0) as i32 + 9) / 10)
 }
 /// Before stock's display update: 0 = let stock draw (popups, camera alerts, dark mode), 1 = alert, 2 = home
 #[no_mangle]

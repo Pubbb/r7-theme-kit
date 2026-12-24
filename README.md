@@ -1,6 +1,6 @@
 # R7 theme kit
 
-Make your own animated theme for the **Uniden R7** radar detector: start-up, home screen, radar alerts and laser alerts.
+Make your own animated theme for the **Uniden R7** radar detector: start-up, self test, home screen, radar alerts and laser alerts.
 It is written so that you can hand it to an AI coding agent and describe what you want.
 
 ![The example theme](docs/example.png)

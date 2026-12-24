@@ -6,6 +6,7 @@ What goes where:
     alerts stock still runs as usual but its drawing is silenced, then the theme is painted
   * the 8 lowest-level display routines get that silence switch, stock's own scan bar is switched off,
     and the boot logo call goes to the theme's start-up sequence
+  * the start-up self test runs as always with its drawing silenced; each wait inside it paints a picture first
   * radar, GPS, sound and the second display program stay byte-identical, which is checked before anything is written
 """
 import hashlib
@@ -28,6 +29,8 @@ UPDATE_CALL, UPDATE = 0x1c05c, 0x700c             # main loop: update the displa
 SCAN_CALL, SCAN = 0x9296, 0x58dc                  # stock's scan bar
 BOOT_CALL, BOOT_LOGO = 0x505e, 0x6dd4
 HOLD_AT, HOLD_STEPS, DELAY_MS = 0x5076, 14, 0xf570      # the start-up picture stays 14 x 50 ms
+TEST_CALL, TEST = 0x5088, 0x50e4                  # start-up self test, and the waits inside it:
+TEST_WAITS = {0x50f6: 'title', 0x5108: 'title', 0x511c: 'title', 0x5140: 'title', 0x53ca: 'step', 0x53ee: 'step', 0x5408: 'step'}
 GATE = 0x20001200                                 # same as ST in engine.rs
 LCD = {0x1785c: 'begin', 0x17866: 'begin', 0x17870: 'setx', 0x17880: 'setx', 0x17890: 'sety', 0x178a0: 'sety',
        0x17932: 'put', 0x1793e: 'put'}
@@ -127,7 +130,7 @@ def compile_theme(gen, theme_rs, at, work):
     lld = next((p for p in root.glob('lib/rustlib/*/bin/rust-lld*') if p.is_file()), None)
     if lld is None:
         raise Problem('rust-lld was not found. Install Rust with rustup (https://rustup.rs), not from a Linux package manager.')
-    r = subprocess.run([str(lld), '-flavor', 'gnu', '-T', str(work / 'link.ld'), '--gc-sections', '-u', 'boot_frame', '-u', 'classify',
+    r = subprocess.run([str(lld), '-flavor', 'gnu', '-T', str(work / 'link.ld'), '--gc-sections', *sum((['-u', x] for x in ('boot_frame', 'classify', 'test_switch', 'test_wait')), []),
                         '-o', str(work / 'all.elf'), str(work / 'all.o'), *libs], capture_output=True, text=True)
     if r.returncode:
         raise Problem('Linking failed. If it says "undefined symbol: core::panicking...", theme.rs divides by a variable or indexes an array.\n' + r.stderr[-2500:])
@@ -166,7 +169,11 @@ def hooks(syms, boot_frames, boot_ms):
                    '70bd'],                                                 # restore and return
         'boot': ['10b5 0024', '2046', syms['boot_frame'],                   # r4 = 0; again: boot_frame(r4)
                  '%02x20' % boot_ms, DELAY_MS,                              # wait
-                 '641c %02x2c f6db' % boot_frames, '10bd']}                 # r4 += 1; if r4 < boot_frames: again; return
+                 '641c %02x2c f6db' % boot_frames, '10bd'],                 # r4 += 1; if r4 < boot_frames: again; return
+        # stock's self test keeps r4 = which signal, r6 = which strength, r8 = number for the left-hand box
+        'test': ['10b5 0120', syms['test_switch'], TEST, '0020', syms['test_switch'], '10bd'],
+        'title': ['08b5 0021', syms['test_wait'], DELAY_MS, '08bd'],                       # r0 = ms (from stock), r1 = 0
+        'step': ['08b5 611c 3246 4346', syms['test_wait'], DELAY_MS, '08bd']}              # r1 = r4 + 1, r2 = r6, r3 = r8
     out, at = b'', {}
     for k, parts in src.items():
         at[k] = HOOKS_AT + len(out)
@@ -204,7 +211,8 @@ def build(name):
     code, syms = compile_theme(gen, folder / 'theme.rs', code_at, ROOT / 'build' / name)
     hk, at = hooks(syms, frames, boot_ms)
     patches = {x: branch(x, at[k], link=False) for x, k in LCD.items()}
-    for x, old, new in ((UPDATE_CALL, UPDATE, at['update']), (BOOT_CALL, BOOT_LOGO, at['boot'])):
+    for x, old, new in ((UPDATE_CALL, UPDATE, at['update']), (BOOT_CALL, BOOT_LOGO, at['boot']), (TEST_CALL, TEST, at['test']),
+                        *((w, DELAY_MS, at[k]) for w, k in TEST_WAITS.items())):
         assert plain[x:x + 4] == branch(x, old)
         patches[x] = branch(x, new)
     assert plain[SCAN_CALL:SCAN_CALL + 4] == branch(SCAN_CALL, SCAN)

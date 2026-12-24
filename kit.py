@@ -51,13 +51,21 @@ def setup(a):
         src = Path(a.file)
         if not src.exists():
             raise B.Problem('No such file: %s' % src)
-        files = {src.name: src.read_bytes()}
-        if zipfile.is_zipfile(src):
-            with zipfile.ZipFile(src) as z:
-                files = {n.rsplit('/', 1)[-1]: z.read(n) for n in z.namelist() if n.lower().endswith('.bin')}
-        good = [n for n in files if B.is_stock(files[n])]
+        # a folder such as Downloads: try the files in it that are named like Uniden's
+        tries = [p for p in sorted(src.iterdir()) if p.is_file() and p.name.lower().startswith('r7') and p.suffix.lower() in ('.zip', '.bin')] if src.is_dir() else [src]
+        if not tries:
+            raise B.Problem('No R7 firmware (R7_....zip) in %s. Give the path of the file you downloaded.' % src)
+        files, good = {}, []
+        for p in tries:
+            files = {p.name: p.read_bytes()}
+            if zipfile.is_zipfile(p):
+                with zipfile.ZipFile(p) as z:
+                    files = {n.rsplit('/', 1)[-1]: z.read(n) for n in z.namelist() if n.lower().endswith('.bin')}
+            good = [n for n in files if B.is_stock(files[n])]
+            if good:
+                break
         if not good:
-            raise B.Problem('%s is not the original R7 v1.53 firmware. Other models, other versions and modified files cannot be used.' % src.name)
+            raise B.Problem(('Nothing in the folder %s is' if src.is_dir() else '%s is not') % src.name + ' the original R7 v1.53 firmware. Other models, other versions and modified files cannot be used.')
         (ROOT / 'firmware').mkdir(exist_ok=True)
         (ROOT / 'firmware' / good[0]).write_bytes(files[good[0]])
     try:
@@ -85,7 +93,7 @@ def make(name):
     import r7emu as E
     out, info = B.build(name)
     print('Built %s: art %d bytes, code %d, %d of %d bytes still free. %d stock bytes changed in %d places.'
-          % (name, info['art'], info['code'], info['left'], info['room'], info['changed'], info['places']))
+          % (name, info['art'], info['code'], info['left'], info['room'], info['changed'], info['places']), flush=True)
     return out, info, E.load_ui(B.stock_file()[1]), E.load_ui(out), B.load_theme(name)[1]
 
 
@@ -115,7 +123,7 @@ def check(a):
 
 def build(a):
     out, info, stock, image, theme = make(a.theme)
-    print('Running the full check. This takes a few minutes.')
+    print('Running the full check. This takes a few minutes.', flush=True)
     import build as B
     import checker as C
     ok, lines = C.check(ROOT, stock, image, theme)
@@ -128,7 +136,7 @@ def build(a):
     p.write_bytes(out)
     p.with_suffix('.txt').write_text('\n'.join(['theme:   ' + a.theme, 'made from: ' + B.stock_file()[0].name, 'sha256:  ' + hashlib.sha256(out).hexdigest(),
                                                 'size:    %d bytes' % len(out), '%d stock bytes changed in %d places' % (info['changed'], info['places']), ''] + lines) + '\n')
-    print('\n'.join(lines[-4:]))
+    print('\n'.join(x for x in lines if not x.startswith('ok ')))
     print('\nReady to flash: %s\nRead docs/FLASHING.md first. This file contains Uniden\'s firmware: keep it to yourself and share themes/%s instead.' % (p, a.theme))
     return 0
 

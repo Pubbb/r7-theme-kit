@@ -25,6 +25,14 @@ fn theme_boot(t: i32) {
     }
 }
 
+fn theme_selftest(t: i32) {
+    // the title of the start-up self test; t runs from 0 to 23
+    scene(88, false, 6, 176);
+    text_mid(2, S_SELFTEST, 88, 12, WHITE, true);
+    boxed(38, 40, 100, 5, OFF, 0, 32);
+    boxed(38, 40, min(100, t * 5), 5, CYAN, 0, 32);
+}
+
 fn theme_home(t: i32) {
     scene(88, false, if wants_scan() { 5 } else { 1 }, 176);
     // top line: clock, compass, driving mode
@@ -68,6 +76,7 @@ fn theme_alert(t: i32) {
         text(2, S_PHOTO, 74, 25, WHITE, true);
     }
     if muted() { tab(status_text(), 36, 1, BLACK, MUTE); }
+    if testing() { tab(S_SELFTEST, 36, 1, BLACK, AMBER); } // sample alerts of the self test
     // up to three other signals: band letter and arrow
     let mut i = 0;
     let mut x = 145;
@@ -89,14 +98,15 @@ fn theme_alert(t: i32) {
 }
 
 fn theme_laser(t: i32) {
-    let on = t % 4 < 2;
-    scene(88, true, 14, 176);
+    let quiet = muted();                         // no flashing and no red once it is muted
+    let on = t % 4 < 2 && !quiet;
+    scene(88, !quiet, 14, 176);
     boxed(0, 0, 176, 60, if on { RED } else { BLACK }, 0, 12);
     boxed(20, 14, 136, 32, BLACK, 0, 24);
-    text_mid(3, S_LASER, 88, 17, if on { WHITE } else { AMBER }, true);
+    text_mid(3, S_LASER, 88, 17, if quiet { MUTE } else if on { WHITE } else { AMBER }, true);
     let gun = gun_text();
     text_mid(1, if r8(gun) != 0 { gun } else { S_WARN }, 88, 49, WHITE, true);
-    if muted() { tab(status_text(), 88, 2, BLACK, MUTE); }
+    if quiet { tab(status_text(), 88, 2, BLACK, MUTE); }
 }
 
 fn theme_row(y: i32) {

@@ -10,17 +10,18 @@ so a frame is described first and then painted one line at a time.
 
 ## theme.rs
 
-You must write these five functions:
+You must write these six functions:
 
 ```rust
 fn theme_boot(t: i32)     // start-up picture t, from 0 to BOOT_FRAMES - 1
 fn theme_home(t: i32)     // the idle screen; t goes up by 1 every frame
 fn theme_alert(t: i32)    // a radar alert
 fn theme_laser(t: i32)    // a laser alert
+fn theme_selftest(t: i32) // title of the start-up self test, t from 0 to about 23
 fn theme_row(y: i32)      // paint line y of the frame that one of the others described
 ```
 
-The first four put things on a list: `text()`, `sprite()`, `boxed()` and so on. `theme_row(y)` then paints the background of line y and calls
+All but `theme_row` put things on a list: `text()`, `sprite()`, `boxed()` and so on. `theme_row(y)` then paints the background of line y and calls
 `sprites_row(y)`, `boxes_row(y)`, `items_row(y)` in the order they should overlap (texts are items). Anything the background needs to know goes through theme variables.
 
 ### What the detector knows
@@ -32,6 +33,7 @@ The first four put things on a list: `text()`, `sprite()`, `boxed()` and so on. 
 | `direction()`, `direction_text(d)` | 1 ahead, 2 behind, 3 beside; `FRONT`, `REAR`, `SIDE` |
 | `has_freq()`, `freq_mhz()` | Photo radar has no frequency. Show the others as `num(freq_mhz(), 3)`, for example `34.712` |
 | `other(i)` | Other signals at the same time, i = 0 to 2: `let (b, d) = other(i);` where b is -1 for none |
+| `testing()` | True while the self test shows sample alerts. It calls `theme_alert` and `theme_laser` with X, K, Ka and laser at three strengths, and every function here then gives the sample's values. Mark them, for example with `S_SELFTEST` |
 | `muted()`, `status_text()` | Must be shown on alerts, laser and home: `MUTED`, `Q-RIDE`, `AUTO MEM` ... (up to 8 letters) |
 | `gun_text()` | Name of the laser gun, or empty (`r8(gun_text()) == 0`) |
 | `gps_fix()`, `clock_text()`, `heading()`, `heading_text(h)` | Clock text is empty without a fix; heading is 0 to 7 (N, NE ...) or -1 |
@@ -45,6 +47,7 @@ Drawing remembers the letters, not the buffer, so that is all you have to mind.
 ### Things to put in a frame
 
 At most 48 letters and symbols, 24 boxes and 6 sprites per frame. More are left out silently.
+Each kind is painted in the order you add it, so a later sprite covers an earlier one (a frame or window around a target, for example). Drawing partly or fully outside the screen is safe.
 
 | Function | Draws |
 | --- | --- |
@@ -72,7 +75,7 @@ At most 48 letters and symbols, 24 boxes and 6 sprites per frame. More are left 
 
 ### Theme variables
 
-`v(i)` and `set(i, value)`, i = 0 to 15. They keep their value between frames. `kind()` tells you which screen is being painted: `BOOT`, `HOME`, `ALERT`, `LASER`.
+`v(i)` and `set(i, value)`, i = 0 to 15. They keep their value between frames. `kind()` tells you which screen is being painted: `BOOT`, `HOME`, `ALERT`, `LASER`, `SELFTEST`.
 Don't count on them at the first frame of a new alert: an alert must be complete from its first frame.
 
 ### What Rust you can use
@@ -90,7 +93,7 @@ By default the theme is compiled without Rust's library, so that nobody has to i
 ```python
 from art import Pen, shrink
 
-BOOT_FRAMES, BOOT_MS = 24, 60       # BOOT_FRAMES x (BOOT_MS + 15) must stay under 2600
+BOOT_FRAMES, BOOT_MS = 24, 60       # BOOT_FRAMES x (BOOT_MS + 15) must stay under 2600; the radar starts that much later
 FRAME_MS = 60                       # 40 to 200
 BAND_COLOURS = {'K': (255, 190, 60)}                    # any of X K KA POP MRCD RT3 RT4
 METER_POINTS = [(78 + 12 * i, 52) for i in range(8)]    # a point inside each signal bar, weakest first
@@ -112,9 +115,19 @@ Every name becomes a constant in `theme.rs`.
 | `a.sprites(name, [pictures])` | A set of pictures with transparency that share 15 colours. Each takes width x height / 2 bytes |
 | `a.table8(name, numbers)`, `a.table16(name, numbers)` | Number tables: 0 to 255, or 0 to 65535 (also colours, with `art.c565(rgb)`) |
 
-`Pen` draws large shapes with polygons and circles, and `shrink(picture, width)` turns a large drawing or a cut-out photo into a crisp small sprite.
+`Pen` draws large shapes on a transparent canvas, for shrinking later. Units are your own: x runs from the centre line (left is negative), y goes up from the bottom edge.
+
+```python
+p = Pen(60, 40)                                         # width and height in your units; p.im is the finished picture
+p.poly([(-10, 0), (10, 0), (0, 25)], (200, 60, 60))     # a filled shape
+p.both([(4, 5), (20, 5), (12, 15)], (90, 90, 90))       # the right half; the left half is mirrored
+p.disc(0, 20, 6, (255, 255, 255))                       # a circle: centre and radius
+a.sprites('TARGET', [shrink(p.im, w) for w in (8, 12, 17, 23, 30, 38, 47, 56)])
+```
+
+`shrink(picture, width)` turns a large drawing or a cut-out photo into a crisp small sprite.
 Draw or cut out the target once and shrink it to eight sizes, one for each signal level.
 
-Names already used by the engine can't be used again, for example `HOME`, `ALERT`, `LASER`, `BOOT`, `ROW`, `ARROWS`, `GUNS`, `S_LASER`, `S_MPH`, `S_GHZ`, `S_NONE`. You can draw with the `S_` ones.
+Names already used by the engine can't be used again, for example `HOME`, `ALERT`, `LASER`, `BOOT`, `ROW`, `ARROWS`, `GUNS`, `S_LASER`, `S_SELFTEST`, `S_MPH`, `S_GHZ`, `S_NONE`. You can draw with the `S_` ones.
 
-There is room for about 62 KB of art and code. The engine and a typical theme.rs take 11 KB of that.
+There is room for about 62 KB of art and code. The engine and a typical theme.rs take 13 KB of that.

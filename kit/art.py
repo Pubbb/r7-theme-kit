@@ -152,7 +152,7 @@ def common(a, band_colours):
     a._add('TRIS', bytes([0x20, 0x70, 0xF8, 0xF8, 0x70, 0x20, 0x70, 0x70, 0x70]))
     a.table16('BAND_C', [c565({**BAND_COLOURS, **band_colours}[b]) for b in BANDS])
     a._add('LABELS', struct.pack('<8I', 0x1fd9a, 0x1fd4a, 0x1fcfa, 0x1fdea, 0x1fdea, 0x1fe3a, 0x1fe8a, 0x1feda), 4)
-    for n, t in {'LASER': 'LASER', 'DASH': '--', 'V': 'V', 'MPH': 'MPH', 'KMH': 'KM/H', 'FT': 'FT', 'M': 'M', 'NONE': '', 'GHZ': 'GHZ'}.items():
+    for n, t in {'LASER': 'LASER', 'SELFTEST': 'SELF TEST', 'DASH': '--', 'V': 'V', 'MPH': 'MPH', 'KMH': 'KM/H', 'FT': 'FT', 'M': 'M', 'NONE': '', 'GHZ': 'GHZ'}.items():
         a.text('S_' + n, t)
     pad = lambda ts, n: b''.join(t.encode().ljust(n, b'\0') for t in ts)  # noqa: E731
     a._add('S_DIR', pad(DIRECTIONS, 6))

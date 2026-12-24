@@ -25,7 +25,7 @@ colours, and what the start-up should say. Tell them the screen is 176 x 60 pixe
 
 ### 2. Set up
 
-Follow "Set up" in `README.md`, then run `python kit.py setup <path to the official zip>` until it says `Ready.`
+Follow "Set up" in `README.md`, then run `python kit.py setup <the official zip, or the folder it is in>` until it says `Ready.`
 On Windows, if you can't activate the environment, call `.venv\Scripts\python.exe kit.py ...` directly.
 If the owner hasn't downloaded the firmware: it is "Firmware Update V1.53" on <https://www.uniden.info/download/index.cfm?s=R7>.
 
@@ -39,9 +39,10 @@ python kit.py preview <name>
 Then edit `themes/<name>/theme.py` and `theme.rs`. Start from the example and change one screen at a time.
 **After every change, run `preview` and open `out/<name>_screens.png` to look at it yourself.** Check for:
 
-- text that touches or covers other text, or runs off the edge (try long values: `12345`, `MRCD`, `LASER ALLY`)
+- text that touches or covers other text, or runs off the edge (the last rows show the awkward cases: long texts, three signals at once, no GPS)
 - text that is hard to read on its background: add an outline, or darken what is behind it
 - the target or mascot growing clearly from weak to strong
+- a strong target from the side that is cut off or covers something
 - the muted alert looking clearly different from a live one
 
 Run `python kit.py check <name> --quick` when the alert screen is roughly done, and again after each larger change.
@@ -66,6 +67,7 @@ Give the owner `docs/FLASHING.md` and walk them through it. Tell them plainly:
 
 - It has been tested in an emulator, which is not the detector. Real colours and speed can differ a little.
 - Flashing modified firmware can leave the detector unusable. Recovery Mode usually rescues a failed update, but that isn't guaranteed.
+- The radar starts later than on the original firmware, by the length of the start-up animation. `build` prints both times ("Start-up"); tell them the difference.
 - How to go back: flash Uniden's original file the same way.
 
 Then ask what they see: start-up, home screen, menu, and an alert when they next meet one.
@@ -76,9 +78,9 @@ Then ask what they see: start-up, home screen, menu, and an alert when they next
 | --- | --- |
 | `The theme did not compile` | Read the first error. Line numbers refer to `build/<name>/all.rs`, which ends with your `theme.rs`. See "What Rust you can use" in `docs/ENGINE.md` |
 | `undefined symbol: core::panicking` | You divided by a variable or indexed an array. Divide by constants; put tables in `theme.py` |
-| `Too big by ... bytes` | Fewer full-screen pictures (about 2.7 KB each), or fewer or smaller sprites |
+| `Too big by ... bytes` | Fewer full-screen pictures (5.3 KB each), or fewer or smaller sprites |
 | `frequency / band / direction not found` | It is missing, covered by something, touching a pixel of the same colour, or too low in contrast |
 | `signal bars ...` | `METER_POINTS` in `theme.py` must lie inside your bars, and unlit bars must be exactly `METER_OFF` |
 | `main loop held up`, `radar starts ... later` | `theme_row()` does too much per line. Move sums into a table in `theme.py`, or start-up has too many pictures |
 | `radar decisions differ` | You wrote to memory that isn't yours. Use only the functions in `docs/ENGINE.md`; never call `s()`, `w8()` or `w16()` with your own addresses |
-| A screen you didn't theme looks like stock | Correct. Menus, pop-up messages, camera alerts, dark mode and the self test stay as Uniden made them |
+| A screen you didn't theme looks like stock | Correct. Menus, pop-up messages, camera alerts and dark mode stay as Uniden made them |

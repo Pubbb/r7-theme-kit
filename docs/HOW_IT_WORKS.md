@@ -14,11 +14,13 @@ It is stored with a simple reversible byte transformation. The file also carries
 | 0x1c05c | call "update display" (0x700c) in the main loop | call our `update` |
 | 0x505e | call "draw boot logo" (0x6dd4) | call our `boot` |
 | 0x5076 | wait 20 x 50 ms after the logo | 14 x 50 ms |
+| 0x5088 | call "self test" (0x50e4) | the same, with stock's drawing silenced |
+| 0x50f6, 0x5108, 0x511c, 0x5140, 0x53ca, 0x53ee, 0x5408 | waits inside the self test (0xf570) | paint a picture, then wait for the rest of the time |
 | 0x9296 | call "scan bar" (0x58dc) | nothing |
 | 0x1785c, 0x17866, 0x17870, 0x17880, 0x17890, 0x178a0, 0x17932, 0x1793e | the eight lowest-level display routines | same, but they do nothing while the gate byte is set |
 | 0x2fa00 to 0x3f800 | empty flash | hooks, art, engine, theme |
 
-That is 46 bytes of stock code in 12 places. Flash from 0x3f800 belongs to the firmware's own data and is never used.
+That is 78 bytes of stock code in 20 places. Flash from 0x3f800 belongs to the firmware's own data and is never used.
 `build.py` proves before it writes a file that nothing else differs, including every other section.
 
 ## A frame
@@ -30,7 +32,7 @@ That is 46 bytes of stock code in 12 places. Flash from 0x3f800 belongs to the f
 
 ## Memory
 
-The engine keeps its data at 0x20001200 to 0x200017a8. That is inside the 4 KB stack area (0x20000ef8 to 0x20001ef8), of which stock uses at most about 500 bytes from the top.
+The engine keeps its data at 0x20001200 to 0x200017b8. That is inside the 4 KB stack area (0x20000ef8 to 0x20001ef8), of which stock uses at most about 500 bytes from the top.
 The checker measures how much is left in every scenario.
 
 ## Variables it reads
