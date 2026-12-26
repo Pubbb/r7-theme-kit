@@ -7,6 +7,9 @@
   python kit.py check <theme> [--quick]        compare it with stock (--quick is for while you work)
   python kit.py build <theme>                  full check, then write the file to flash in out/
 
+preview, play, check and build take --hw st for detectors with the ST display chip (hardware 1.x.x). That is experimental.
+preview, check and build use about 60 % of the processors; --jobs N sets the number of processes.
+
 Nothing here can flash a detector, download anything, or change the official file.
 """
 import argparse
@@ -80,6 +83,7 @@ def new(a):
     import build as B
     if not a.theme.isidentifier() or not a.theme.isascii():
         raise B.Problem('Use only letters, digits and _ in the name.')
+    B.check_name(a.theme)
     to = ROOT / 'themes' / a.theme
     if to.exists():
         raise B.Problem('themes/%s already exists.' % a.theme)
@@ -94,57 +98,78 @@ This method was tested on one detector only: a Uniden R7 with firmware 153.150.1
 Your theme itself has only been tested in an emulator.'''
 
 
-def make(name, version=None):
+ST_WARNING = '''EXPERIMENTAL: --hw st is for detectors with the ST display chip (hardware 1.x.x). No file made this way has ever been tried on a
+real detector; it has only run in an emulator.'''
+
+
+def make(name, hw, version=None):
     import build as B
     import r7emu as E
-    out, info = B.build(name, version or B.FIRST_VERSION)
+    from targets import TARGETS
+    target = TARGETS[hw]
+    if hw == 'st':
+        print(ST_WARNING, flush=True)
+    out, info = B.build(name, target, version or B.FIRST_VERSION)
     print('Built %s: art %d bytes, code %d, %d of %d bytes still free. %d stock bytes changed in %d places.'
           % (name, info['art'], info['code'], info['left'], info['room'], info['changed'], info['places']), flush=True)
-    return out, info, E.load_ui(B.stock_file()[1]), E.load_ui(out), B.load_theme(name)[1]
+    return out, info, E.load_ui(B.stock_file()[1], target), E.load_ui(out, target), B.load_theme(name)[1], target
+
+
+def suffix(hw):
+    return '' if hw == 'nu' else '_' + hw
 
 
 def preview(a):
-    _, _, _, image, _ = make(a.theme)
+    _, _, _, image, _, target = make(a.theme, a.hw)
     import preview as P
     OUT.mkdir(exist_ok=True)
-    for p in P.save(image, OUT / a.theme, a.gif):
+    for p in P.save(image, OUT / (a.theme + suffix(a.hw)), a.gif, target=target, workers=a.jobs):
         print('saved', p)
     return 0
 
 
 def play(a):
-    _, _, _, image, _ = make(a.theme)
+    _, _, _, image, _, target = make(a.theme, a.hw)
     import r7emu as E
-    E.play(image, a.theme)
+    E.play(image, a.theme, target=target)
     return 0
 
 
 def check(a):
-    _, _, stock, image, theme = make(a.theme)
+    _, _, stock, image, theme, target = make(a.theme, a.hw)
     import checker as C
-    ok, lines = C.check(ROOT, stock, image, theme, a.quick)
+    ok, lines = C.check(ROOT, stock, image, theme, a.quick, target=target, workers=a.jobs)
     print('\n'.join(lines))
     return 0 if ok else 1
 
 
 def build(a):
     import build as B
-    out, info, stock, image, theme = make(a.theme, B.next_version())
-    print('Running the full check. This takes a few minutes.', flush=True)
+    out, info, stock, image, theme, target = make(a.theme, a.hw, B.next_version())
+    print('Running the full check. This takes 5 to 10 minutes.', flush=True)
     import checker as C
-    ok, lines = C.check(ROOT, stock, image, theme)
+    ok, lines = C.check(ROOT, stock, image, theme, target=target, workers=a.jobs)
     if not ok:
         print('\n'.join(x for x in lines if not x.startswith('ok ')))
         print('No file was written, because the check failed.')
         return 1
     OUT.mkdir(exist_ok=True)
-    p = OUT / ('R7_v%d_%s_%s.bin' % (info['version'], a.theme, time.strftime('%Y%m%d_%H%M%S')))
+    p = OUT / ('R7_v%d_%s_%s_%s.bin' % (info['version'], a.theme, a.hw, time.strftime('%Y%m%d_%H%M%S')))
+    risk = RISK if a.hw == 'nu' else ST_WARNING + '\n' + RISK
     p.write_bytes(out)
     p.with_suffix('.txt').write_text('\n'.join(['theme:   ' + a.theme, 'version: %d (stock is 153)' % info['version'], 'made from: ' + B.stock_file()[0].name, 'sha256:  ' + hashlib.sha256(out).hexdigest(),
-                                                'size:    %d bytes' % len(out), '%d stock bytes changed in %d places' % (info['changed'], info['places']), '', RISK, ''] + lines) + '\n')
+                                                'size:    %d bytes' % len(out), '%d stock bytes changed in %d places' % (info['changed'], info['places']), '', risk, ''] + lines) + '\n')
     print('\n'.join(x for x in lines if not x.startswith('ok ')))
-    print('\nReady to flash: %s\n\n%s\n\nRead docs/FLASHING.md first. This file contains Uniden\'s firmware: keep it to yourself and share themes/%s instead.' % (p, RISK, a.theme))
+    print('\n%s: %s\n\n%s\n\nRead docs/FLASHING.md first. This file contains Uniden\'s firmware: keep it to yourself and share themes/%s instead.'
+          % ('Ready to flash' if a.hw == 'nu' else 'Written, untested', p, risk, a.theme))
     return 0
+
+
+def count(s):
+    n = int(s)
+    if not 1 <= n <= 60:
+        raise ValueError
+    return n
 
 
 def main():
@@ -157,13 +182,23 @@ def main():
             s.add_argument('file', nargs='?')
         else:
             s.add_argument('theme')
+        if fn not in (setup, new):
+            s.add_argument('--hw', choices=('nu', 'st'), default='nu', help='display chip: nu (default) or st (experimental)')
+        if fn in (preview, check, build):
+            s.add_argument('--jobs', type=count, metavar='N', help='processes to use at once (normally about 60 %% of the processors)')
         if fn is preview:
             s.add_argument('--gif', action='store_true', help='also save a one-minute drive as a GIF')
         if fn is check:
             s.add_argument('--quick', action='store_true')
     a = ap.parse_args()
+    if not __debug__:
+        print('Run this without -O or PYTHONOPTIMIZE: they switch off checks on the theme.')
+        return 1
     try:
         return a.fn(a)
+    except KeyboardInterrupt:
+        print('Stopped.')
+        return 130
     except Exception as e:
         if type(e).__name__ != 'Problem':
             raise

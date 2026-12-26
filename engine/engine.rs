@@ -13,8 +13,9 @@
 // Only divide by constants, and don't index arrays: put tables in theme.py and read them with r8/r16/g.
 
 // ---- memory ------------------------------------------------------------------------------------
-// A part of the stack area that stock never reaches (it uses about 500 of 4096 bytes).
-const ST: u32 = 0x20001200; // byte 0: stock drawing is silenced while this is set (see kit/build.py)
+// Everything called AT_... comes from kit/targets.py, through kit/build.py: the two display processors keep things in different places.
+// Our own memory is a part of the stack area that stock never reaches (it uses about 500 of 4096 bytes).
+const ST: u32 = AT_ENGINE_RAM; // byte 0: stock drawing is silenced while this is set (see kit/build.py)
 const PREV: u32 = ST + 1;
 const TEST: u32 = ST + 2; // 1 while the start-up self test runs
 // ST + 3 = 1 while the added code passed its check at the last start (see guard() in kit/build.py)
@@ -33,7 +34,10 @@ const ROW: u32 = ST + 0xA0; // 176 pixels, RGB565
 const SPRS: u32 = ST + 0x200;
 const BOXES: u32 = ST + 0x248;
 const ITEMS: u32 = ST + 0x368;
-const DEMO: u32 = ST + 0x5A8; // self test: a sample alert, laid out like CUR
+const DEMO: u32 = ST + 0x5A8; // self test: a sample alert, laid out like CUR (16 bytes)
+const OWED: u32 = ST + 0x5B8; // self test: 0.1 ms ticks that painting took and no wait has made up for yet (it may be negative)
+const HEAD: u32 = ST + 0x5BC; // byte: 1 + the heading while the car last moved, 0 = it hasn't moved yet
+const FRESH: u32 = ST + 0x5BD; // 1 while the first frame after a change of the alert is painted
 const MAXSPR: i32 = 6;
 const MAXBOX: i32 = 24;
 const MAXITEM: i32 = 48; // characters and symbols
@@ -43,11 +47,10 @@ const HOME: i32 = 2;
 const ALERT: i32 = 3;
 const LASER: i32 = 4;
 const SELFTEST: i32 = 5;
-const SLICE: i32 = 15; // lines per main-loop pass
 
-const GPS: u32 = 0x200005be;
-const CFG: u32 = 0x200008ec;
-const CUR: u32 = 0x20000abc; // the alert stock is showing: type, level, frequency, direction
+const GPS: u32 = AT_GPS;
+const CFG: u32 = AT_SETTINGS;
+const CUR: u32 = AT_ALERT; // the alert stock is showing: type, level, frequency, direction
 
 #[inline(always)] fn r8(a: u32) -> i32 { unsafe { *(a as *const u8) as i32 } }
 #[inline(always)] fn r16(a: u32) -> i32 { unsafe { *(a as *const u16) as i32 } }
@@ -55,9 +58,9 @@ const CUR: u32 = 0x20000abc; // the alert stock is showing: type, level, frequen
 #[inline(always)] fn s(a: u32, v: i32) { unsafe { *(a as *mut i32) = v } }
 #[inline(always)] fn w8(a: u32, v: i32) { unsafe { *(a as *mut u8) = v as u8 } }
 #[inline(always)] fn w16(a: u32, v: i32) { unsafe { *(a as *mut u16) = v as u16 } }
-#[inline(always)] fn now() -> u32 { unsafe { volatile_load(0x20000080 as *const u32) } } // 0.1 ms ticks
-#[inline(always)] fn cmd(v: i32) { unsafe { volatile_store(0x60000000 as *mut u8, v as u8) } }
-#[inline(always)] fn dat(v: i32) { unsafe { volatile_store(0x60000001 as *mut u8, v as u8) } }
+#[inline(always)] fn now() -> u32 { unsafe { volatile_load(AT_CLOCK as *const u32) } } // 0.1 ms ticks
+#[inline(always)] fn cmd(v: i32) { unsafe { volatile_store(AT_LCD_CMD as *mut u8, v as u8) } }
+#[inline(always)] fn dat(v: i32) { unsafe { volatile_store(AT_LCD_DATA as *mut u8, v as u8) } }
 #[inline(always)] fn min(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
 #[inline(always)] fn max(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
 #[inline(always)] fn abs(a: i32) -> i32 { if a < 0 { -a } else { a } }
@@ -81,49 +84,55 @@ fn level() -> i32 { max(1, min(r8(cur() + 4), 8)) }
 fn direction() -> i32 { r8(cur() + 12) }
 fn freq_mhz() -> i32 { min(g(cur() + 8), 99999) }
 /// is a status such as "muted" active? Then show status_text().
-fn muted() -> bool { r8(0x200001e2) > 1 }
-fn status_text() -> u32 { g(S_STATUS + (min(r8(0x200001e2), 9) as u32) * 4) as u32 }
+fn muted() -> bool { r8(AT_STATUS) > 1 }
+fn status_text() -> u32 { g(S_STATUS + (min(r8(AT_STATUS), 9) as u32) * 4) as u32 }
 /// laser gun name, or empty when unknown or switched off by the owner. In the self test: "SELF TEST"
 fn gun_text() -> u32 {
     if testing() { return S_SELFTEST; }
-    let id = r8(0x20000036);
+    let id = r8(AT_GUN);
     if r8(CFG + 0xa) != 1 && id < 21 { GUNS + (id as u32) * 12 } else { S_NONE }
 }
 /// other signals received at the same time, i = 0 .. 2: (band 0-2 or -1 for none, direction 1-3)
 fn other(i: i32) -> (i32, i32) {
     if testing() { return (-1, 0); }
-    let q = 0x2000088c + (i as u32) * 8;
+    let q = AT_OTHERS + (i as u32) * 8;
     let b = r8(q);
     let t = r8(CUR);
     let same = (b == t - 4 || t >= 8) && abs(r16(q + 4) - g(CUR + 8)) <= 20;
     if b >= 1 && b <= 3 && r8(q + 1) > 0 && !same { (b - 1, r8(q + 2)) } else { (-1, 0) }
 }
 fn gps_fix() -> bool { r8(GPS) == 1 }
-/// 0 .. 7 = N, NE .. NW, or -1
-fn heading() -> i32 { let h = r8(GPS + 3); if gps_fix() && h < 8 { h } else { -1 } }
+/// 0 .. 7 = N, NE .. NW, or -1: no fix, or the car hasn't moved yet. While it stands still this is the last heading.
+fn heading() -> i32 { if gps_fix() { r8(HEAD) - 1 } else { -1 } }
+/// The detector has no compass sensor: the heading is the way the GPS position moves, so in a parked car it is noise.
+/// Take it when the car moves by stock's own measure (ui_nu 0xf906): more than 6 mph or 9 km/h on the display, which is 1 above the real speed.
+fn note_heading() {
+    let h = r8(GPS + 3);
+    if gps_fix() && h < 8 && r8(GPS + 4) >= (if r8(CFG + 0xc0) == 1 { 7 } else { 10 }) { w8(HEAD, h + 1); }
+}
 fn heading_text(h: i32) -> u32 { S_COMPASS + (h as u32) * 3 }
 /// 0 highway, 1 city, 2 advanced
-fn mode() -> i32 { if r8(CFG + 0xc9) == 0 { 2 } else if r8(0x200003c4) == 0 && r8(CFG + 0xc9) == 1 { 1 } else { 0 } }
+fn mode() -> i32 { if r8(CFG + 0xc9) == 0 { 2 } else if r8(AT_CITY) == 0 && r8(CFG + 0xc9) == 1 { 1 } else { 0 } }
 fn mode_text() -> u32 { S_MODE + (mode() as u32) * 5 }
 /// the owner chose "Scan" as main display: show some movement
 fn wants_scan() -> bool { r8(CFG + 0xd1) == 1 }
 /// flips each time the radar finishes a sweep: a real "I'm working" sign
-fn heartbeat() -> i32 { r8(0x20000355) & 1 }
+fn heartbeat() -> i32 { r8(AT_SWEEP) & 1 }
 fn band_colour(b: i32) -> i32 { r16(BAND_C + (b as u32) * 2) }
 fn band_text(b: i32) -> u32 { S_BANDS + (b as u32) * 5 }
 fn direction_text(d: i32) -> u32 { S_DIR + ((d - 1) as u32) * 6 }
 
 /// kind of value the owner chose for the left-hand box: 0 none, 1 number, 2 compass
-fn box_kind() -> i32 { let k = r8(0x200001e0); if k == 5 || k == 8 { 2 } else if k >= 2 && k <= 7 { 1 } else { 0 } }
+fn box_kind() -> i32 { let k = r8(AT_LEFT_BOX); if k == 5 || k == 8 { 2 } else if k >= 2 && k <= 7 { 1 } else { 0 } }
 /// that value and its unit, as text
 fn box_text() -> (u32, u32) {
-    let k = r8(0x200001e0);
+    let k = r8(AT_LEFT_BOX);
     if testing() {
         if k == 5 { return (heading_text(g(VAL) & 7), S_NONE); }
         return (num(g(VAL), if k == 4 { 1 } else { 0 }), if k == 4 { S_V } else if k == 6 { S_MPH } else { S_FT });
     }
     let fix = gps_fix();
-    if k == 4 { return (num(r8(0x20000022), 1), S_V); }
+    if k == 4 { return (num(r8(AT_BATTERY), 1), S_V); }
     if k == 6 || k == 7 { return (if fix { num(r8(GPS + 4), 0) } else { S_DASH }, if k == 6 { S_MPH } else { S_KMH }); }
     if k == 2 || k == 3 {
         let mut a = S_DASH;
@@ -317,7 +326,7 @@ fn stock_text(font: i32, a: u32, x: i32, y: i32, c: i32) -> i32 {
         let ch = r8(a);
         if ch == 0 { return x; }
         let k = if font == 2 { 2 } else { 1 };
-        let q = if font == 1 { 0x2d379 + ((ch - 0x2d) as u32) * 33 } else if font == 2 { 0x2bd92 + ((ch - 0x28) as u32) * 14 } else { 0x2c024 + ((ch - 0x20) as u32) * 49 };
+        let q = if font == 1 { AT_FONT1 + ((ch - 0x2d) as u32) * 33 } else if font == 2 { AT_FONT2 + ((ch - 0x28) as u32) * 14 } else { AT_FONT9 + ((ch - 0x20) as u32) * 49 };
         item(font, q + 1, x, y, c, true);
         x += if ch == 46 { 6 * k } else { (r8(q) + 1) * k + (if font == 9 { 1 } else { 0 }) };
         a += 1;
@@ -326,7 +335,7 @@ fn stock_text(font: i32, a: u32, x: i32, y: i32, c: i32) -> i32 {
 /// stock's own band label, 32x20
 fn stock_band(x: i32, y: i32, c: i32) { item(3, g(LABELS + (band() as u32) * 4) as u32, x, y, c, true); }
 /// photo radar has no frequency; stock shows this 48x13 label instead
-fn photo_label(x: i32, y: i32, c: i32) { item(6, 0x1ff54, x, y, c, true); item(7, 0x1ff54, x + 32, y, c, true); }
+fn photo_label(x: i32, y: i32, c: i32) { item(6, AT_PHOTO_LABEL, x, y, c, true); item(7, AT_PHOTO_LABEL, x + 32, y, c, true); }
 fn has_freq() -> bool { r8(cur()) < 11 }
 /// 17x15 arrow, d = 1 ahead (up), 2 behind (down), 3 beside
 fn arrow(d: i32, x: i32, y: i32, c: i32) { if d >= 1 && d <= 3 { item(4, ARROWS + ((d - 1) as u32) * 60, x, y, c, true); } }
@@ -416,12 +425,12 @@ pub extern "C" fn start_up() {
     w8(PREV, 0);
     w8(TEST, 0);
     let mut a = NEXT;
-    while a < DEMO + 16 { s(a, 0); a += 4; }
+    while a < ST + 0x5C0 { s(a, 0); a += 4; }
     s(NEXT, 60);
 }
 #[no_mangle]
 pub extern "C" fn boot_frame(t: i32) {
-    if t == 0 { w8(TEST, 0); let mut i = 0; while i < 16 { set(i, 0); i += 1; } }
+    if t == 0 { w8(TEST, 0); w8(FRESH, 0); w8(HEAD, 0); s(NEXT, 60); s(KEY, 0); let mut i = 0; while i < 16 { set(i, 0); i += 1; } }
     s(TIME, t);
     begin(BOOT);
     theme_boot(t);
@@ -432,6 +441,7 @@ pub extern "C" fn boot_frame(t: i32) {
 pub extern "C" fn test_switch(on: i32) {
     w8(TEST, on);
     w8(ST, on);
+    s(OWED, 0);
     s(TIME, 0);
 }
 /// In place of each wait inside the self test: paint a picture, return how much of the wait is left (ms).
@@ -450,20 +460,23 @@ pub extern "C" fn test_wait(ms: i32, step: i32, sub: i32, val: i32) -> i32 {
     else { begin(ALERT); theme_alert(t); }
     paint(0, 60);
     s(TIME, t + 1);
-    max(1, ms - ((now() - t0) as i32 + 9) / 10)
+    let owed = g(OWED) + (now() - t0) as i32 - TEST_DRAW;
+    let left = max(1, ms - owed / 10);
+    s(OWED, owed - (ms - left) * 10);
+    left
 }
 /// Before stock's display update: 0 = let stock draw (popups, camera alerts, dark mode), 1 = alert, 2 = home
 #[no_mangle]
 pub extern "C" fn classify() -> i32 {
     let mut m = 2;
-    if r8(0x2000004d) != 0 || r8(0x20000050) != 0 { m = 0; }
-    else if r16(0x20000030) != 0 { m = 1; }
+    if r8(AT_POPUP1) != 0 || r8(AT_POPUP2) != 0 { m = 0; }
+    else if r16(AT_BANDS) != 0 { m = 1; }
     else if r8(GPS + 9) != 0x7F { m = 0; }
     else {
-        let d = r8(0x2000036c);
-        if d == 1 || (d == 5 && r8(0x200001a9) == 1) { m = 0; }
+        let d = r8(AT_DARK);
+        if d == 1 || (d == 5 && r8(AT_DARK2) == 1) { m = 0; }
     }
-    if m == 0 && r8(PREV) != 0 { w8(0x20000348, 1); } // our picture is on the panel: make stock repaint everything
+    if m == 0 && r8(PREV) != 0 { w8(AT_REDRAW, 1); } // our picture is on the panel: make stock repaint everything
     w8(PREV, m);
     if m == 0 { s(NEXT, 60); s(KEY, 0); }
     m
@@ -471,15 +484,20 @@ pub extern "C" fn classify() -> i32 {
 /// After stock's display update (which was silenced): paint the next part of our picture
 #[no_mangle]
 pub extern "C" fn render(m: i32) {
+    note_heading();
     if m == 0 { return; }
     let mut key = m << 28;
     if m == 1 {
         let typ = r8(CUR);
-        if r8(0x20000349) != 2 || typ < 4 || typ > 12 || typ == 9 { return; } // stock hasn't started on this alert yet
-        key ^= typ << 24 ^ r8(CUR + 4) << 20 ^ r8(CUR + 12) << 18 ^ g(CUR + 8) ^ r8(0x200001e2) << 13;
+        if r8(AT_SCREEN) != 2 || typ < 4 || typ > 12 || typ == 9 { return; } // stock hasn't started on this alert yet
+        key ^= typ << 24 ^ r8(CUR + 4) << 20 ^ r8(CUR + 12) << 18 ^ g(CUR + 8) ^ r8(AT_STATUS) << 13;
     }
     let now = now();
-    if key != g(KEY) || (g(NEXT) >= 60 && now - g(LAST) as u32 >= FRAME_TICKS) {
+    let busy = g(NEXT) < 60;
+    // A change starts a new frame at once, except while the frame for the change before it is painted: that one is finished first,
+    // or changes in quick succession would only ever repaint the top. So old and new are never mixed for longer than one short frame.
+    if (key != g(KEY) && !(busy && r8(FRESH) == 1)) || (!busy && now - g(LAST) as u32 >= FRAME_TICKS) {
+        w8(FRESH, (m == 1 && key != g(KEY)) as i32);
         s(KEY, key);
         s(LAST, now as i32);
         let t = (g(TIME) + 1) & 0xFFFF;
@@ -490,5 +508,6 @@ pub extern "C" fn render(m: i32) {
         else { begin(ALERT); theme_alert(t); }
     }
     let y = g(NEXT);
-    if y < 60 { let e = min(60, y + SLICE); paint(y, e); s(NEXT, e); }
+    let n = if r8(FRESH) == 1 { FIRST_SLICE } else { SLICE };
+    if y < 60 { let e = min(60, y + n); paint(y, e); s(NEXT, e); }
 }
