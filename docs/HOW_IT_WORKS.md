@@ -11,17 +11,30 @@ It is stored with a simple reversible byte transformation. The file also carries
 
 | Where | Stock | With a theme |
 | --- | --- | --- |
+| 0x400 | version number 153 (u16: model << 10, plus version) | 201 or higher, also in the trailer behind the program |
+| 0x5052 | call "set colour" (0x9d60), the first call at every start | check the added code, then the same |
 | 0x1c05c | call "update display" (0x700c) in the main loop | call our `update` |
 | 0x505e | call "draw boot logo" (0x6dd4) | call our `boot` |
 | 0x5076 | wait 20 x 50 ms after the logo | 14 x 50 ms |
 | 0x5088 | call "self test" (0x50e4) | the same, with stock's drawing silenced |
 | 0x50f6, 0x5108, 0x511c, 0x5140, 0x53ca, 0x53ee, 0x5408 | waits inside the self test (0xf570) | paint a picture, then wait for the rest of the time |
-| 0x9296 | call "scan bar" (0x58dc) | nothing |
+| 0x9296 | call "scan bar" (0x58dc) | nothing, or the scan bar if the check failed |
 | 0x1785c, 0x17866, 0x17870, 0x17880, 0x17890, 0x178a0, 0x17932, 0x1793e | the eight lowest-level display routines | same, but they do nothing while the gate byte is set |
+| 0x2f8d8 to 0x2fa00 | blank | the guard: the check, and the choice between theme and stock |
 | 0x2fa00 to 0x3f800 | empty flash | hooks, art, engine, theme |
 
-That is 78 bytes of stock code in 20 places. Flash from 0x3f800 belongs to the firmware's own data and is never used.
+That is 84 bytes of stock code in 22 places, plus the blank bytes. Flash from 0x3f800 belongs to the firmware's own data and is never used.
 `build.py` proves before it writes a file that nothing else differs, including every other section.
+
+## The guard
+
+At every start, `check` adds up all words from 0x2fa00 to the end of the theme and compares the result with the number `build.py` stored. Only if it matches is the byte at 0x20001203 set to 1.
+Every call into the theme goes through the guard, which looks at that byte and otherwise goes where stock went. So a theme that is damaged or only half written gives stock's own screens.
+It can't help when stock's part of the program is damaged, or against a mistake in a theme that arrived intact.
+
+## The version number
+
+Without Recovery Mode, the update tool sends a part when its number differs from the one on the detector, higher or lower. `kit.py build` uses 201, 202 and so on, one more than the newest file in `out/`.
 
 ## A frame
 
@@ -55,6 +68,11 @@ The checker measures how much is left in every scenario.
 ## The display
 
 176 x 60, RGB565. Commands go to 0x60000000 and data to 0x60000001: 0x15 columns, 0x75 lines, 0x5c pixels follow.
+
+## Speed
+
+The processor runs at 50.19 MHz: stock sets its clock register (0x40000240) to 0x85639, which is 22.1184 MHz x 59 / 13 / 2. The watchdog resets it after about 668 ms without a sign of life.
+Earlier versions of this kit assumed 84 MHz, so their timings were too good.
 
 ## The emulator and the checker
 

@@ -35,6 +35,15 @@ SELF_TESTS = {'self test': ({}, None), 'self test, skipped at K': ({}, 3300), 's
               'self test, other left box': ({1: 0}, None), 'self test, noise in memory': ({'noise': 1}, None)}
 
 
+DAMAGED = 'damaged theme, stock takes over'
+
+
+def damage(image):
+    b = bytearray(image)
+    b[(0x2fa00 + len(b)) // 2] ^= 4
+    return bytes(b)
+
+
 def scenarios(quick=False):
     """name -> (settings, steps); a step is (action, args, ms to run, what to check at the end)"""
     out = {}
@@ -81,6 +90,9 @@ def scenarios(quick=False):
             out['popup %d' % c] = ({}, [('hold', (at, c), 700, 'any'), ('unhold', (at, 0), 1500, 'home'), ('signal', ('K', 0x40, 'front'), 900, 'alert'),
                                         ('hold', (at, c), 700, 'same'), ('unhold', (at, 0), 1500, 'alert')])
     out['self test on'] = ({0xc8: 1}, [('wait', (), 9000, 'home'), ('signal', ('X', 0x60, 'front'), 900, 'alert')])
+    # the added code damaged, as after a bad update: the detector has to run with stock's own screens. The first home screen isn't compared:
+    # it comes 0.3 s sooner than on stock, so the scan bar is elsewhere in its sweep. After an alert the sweep starts afresh and has to match
+    out[DAMAGED] = ({}, [('wait', (), 500, None), ('signal', ('Ka', 0x80, 'front'), 900, 'same'), ('signal', ('K', 0x40, 'rear'), 900, 'same'), ('quiet', (), 0, 'same')])
     out['no GPS'] = ({}, [('wait', (), 2000, 'home'), ('wait', (), 9000, 'home')])
     return out
 
@@ -454,7 +466,7 @@ def check(root, stock_image, image, theme, quick=False, say=print):
         cache = pickle.loads(path.read_bytes())           # our own results from an earlier run; stock never changes
     except (OSError, pickle.PickleError, EOFError):
         cache = {}
-    jobs = [(image, 'theme', n, scen[n]) for n in scen] + [(stock_image, 'stock', n, scen[n]) for n in scen if key[n] not in cache]
+    jobs = [(damage(image) if n == DAMAGED else image, 'theme', n, scen[n]) for n in scen] + [(stock_image, 'stock', n, scen[n]) for n in scen if key[n] not in cache]
     jobs.sort(key=lambda j: -sum(s[2] for s in j[3][1]))
     names = list(SELF_TESTS)[:2 if quick else None]
     res, lines, fails, hints, total = {}, [], 0, set(), 0
@@ -479,7 +491,7 @@ def check(root, stock_image, image, theme, quick=False, say=print):
             lines.append('%-4s %-28s %2d screens' % ('FAIL' if bad else 'ok', n, checked))
             lines += ['       ' + b[:900] for b in bad[:4]] + (['       ... and %d more' % (len(bad) - 4)] if len(bad) > 4 else [])
         react = quickest.result()
-    ok = lambda w, k: [r[k] for (n, q), r in res.items() if q == w and k in r]  # noqa: E731
+    ok = lambda w, k: [r[k] for (n, q), r in res.items() if q == w and k in r and n != DAMAGED]  # noqa: E731
     if react is None or react > 150:
         fails += 1
         lines.append('FAIL the alert screen takes %s to appear' % ('forever' if react is None else '%.0f ms' % react))

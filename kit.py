@@ -94,10 +94,10 @@ This method was tested on one detector only: a Uniden R7 with firmware 153.150.1
 Your theme itself has only been tested in an emulator.'''
 
 
-def make(name):
+def make(name, version=None):
     import build as B
     import r7emu as E
-    out, info = B.build(name)
+    out, info = B.build(name, version or B.FIRST_VERSION)
     print('Built %s: art %d bytes, code %d, %d of %d bytes still free. %d stock bytes changed in %d places.'
           % (name, info['art'], info['code'], info['left'], info['room'], info['changed'], info['places']), flush=True)
     return out, info, E.load_ui(B.stock_file()[1]), E.load_ui(out), B.load_theme(name)[1]
@@ -128,9 +128,9 @@ def check(a):
 
 
 def build(a):
-    out, info, stock, image, theme = make(a.theme)
-    print('Running the full check. This takes a few minutes.', flush=True)
     import build as B
+    out, info, stock, image, theme = make(a.theme, B.next_version())
+    print('Running the full check. This takes a few minutes.', flush=True)
     import checker as C
     ok, lines = C.check(ROOT, stock, image, theme)
     if not ok:
@@ -138,9 +138,9 @@ def build(a):
         print('No file was written, because the check failed.')
         return 1
     OUT.mkdir(exist_ok=True)
-    p = OUT / ('R7_v153_%s_%s.bin' % (a.theme, time.strftime('%Y%m%d_%H%M%S')))
+    p = OUT / ('R7_v%d_%s_%s.bin' % (info['version'], a.theme, time.strftime('%Y%m%d_%H%M%S')))
     p.write_bytes(out)
-    p.with_suffix('.txt').write_text('\n'.join(['theme:   ' + a.theme, 'made from: ' + B.stock_file()[0].name, 'sha256:  ' + hashlib.sha256(out).hexdigest(),
+    p.with_suffix('.txt').write_text('\n'.join(['theme:   ' + a.theme, 'version: %d (stock is 153)' % info['version'], 'made from: ' + B.stock_file()[0].name, 'sha256:  ' + hashlib.sha256(out).hexdigest(),
                                                 'size:    %d bytes' % len(out), '%d stock bytes changed in %d places' % (info['changed'], info['places']), '', RISK, ''] + lines) + '\n')
     print('\n'.join(x for x in lines if not x.startswith('ok ')))
     print('\nReady to flash: %s\n\n%s\n\nRead docs/FLASHING.md first. This file contains Uniden\'s firmware: keep it to yourself and share themes/%s instead.' % (p, RISK, a.theme))

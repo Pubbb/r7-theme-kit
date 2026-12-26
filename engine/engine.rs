@@ -17,6 +17,7 @@
 const ST: u32 = 0x20001200; // byte 0: stock drawing is silenced while this is set (see kit/build.py)
 const PREV: u32 = ST + 1;
 const TEST: u32 = ST + 2; // 1 while the start-up self test runs
+// ST + 3 = 1 while the added code passed its check at the last start (see guard() in kit/build.py)
 const NEXT: u32 = ST + 4; // next line to paint; 60 = frame finished
 const TIME: u32 = ST + 8;
 const LAST: u32 = ST + 12;
@@ -408,6 +409,15 @@ fn paint(y0: i32, y1: i32) {
         while a < ROW + 352 { let c = r16(a); dat(c >> 8); dat(c); a += 2; }
         y += 1;
     }
+}
+/// At every start, right after the check of the added code: memory holds anything after power-on, and old values after a restart
+#[no_mangle]
+pub extern "C" fn start_up() {
+    w8(PREV, 0);
+    w8(TEST, 0);
+    let mut a = NEXT;
+    while a < DEMO + 16 { s(a, 0); a += 4; }
+    s(NEXT, 60);
 }
 #[no_mangle]
 pub extern "C" fn boot_frame(t: i32) {

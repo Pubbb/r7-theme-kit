@@ -21,9 +21,10 @@ You need:
 ## Flash
 
 1. Connect the detector and open the tool. It should say **CONNECTED** and **R7**.
-2. Save your settings: **User Setting**, **Load from unit**, **Save file**. Recovery Mode can reset them.
+2. Save your settings: **User Setting**, **Load from unit**, **Save file**, in case they get reset.
 3. Open **Download Files**, choose **Open** and pick your theme's `.bin`.
-4. Tick **Recovery Mode**. The theme keeps version number 1.53, and without this the tool skips a version that is already installed.
+4. Leave **Recovery Mode** off. The display part of your theme has its own version number, 2.01 or higher, so the tool sees that it differs and sends only that part.
+   This worked on our detector with a theme built by the same method, and another R7 owner updates this way too. If the tool says there is nothing to update, tick **Recovery Mode**.
 5. Choose **Start Download**. Don't touch the detector, the cable or the PC until it says it has finished.
 6. The detector restarts with your start-up screen. If your settings are gone, open the saved file and use **Store to unit**.
 
@@ -31,7 +32,12 @@ Look through the menu and the home screen before you drive, and check that you s
 
 ## Go back to the original
 
-Do the same with Uniden's original `.bin`, also with Recovery Mode ticked.
+Do the same with Uniden's original `.bin`. The tool sends it because the number differs, even though it is lower. If it doesn't, tick **Recovery Mode**.
+
+## If you see Uniden's own screens after flashing a theme
+
+At every start the detector checks the theme. If any of it is missing or damaged, it uses the original screens and works as before. Flash the theme again
+(tick **Recovery Mode**, because the number is now the same). This has only been tested in the emulator, and it can't help if the original part of the program is damaged.
 
 ## If it doesn't start
 

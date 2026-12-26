@@ -60,7 +60,7 @@ python kit.py build <name>
 ```
 
 This runs the full comparison with the original firmware. It takes a few minutes, so allow for that in your timeout. No file is written unless everything passes.
-`note` lines are suggestions; fix them or tell the owner what is missing. The result is `out/R7_v153_<name>_<time>.bin`, with a report next to it.
+`note` lines are suggestions; fix them or tell the owner what is missing. The result is `out/R7_v<version>_<name>_<time>.bin` (version 201 or higher), with a report next to it.
 
 ### 6. Hand over
 

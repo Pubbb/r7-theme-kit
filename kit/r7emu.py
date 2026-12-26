@@ -23,13 +23,15 @@ from unicorn import arm_const as A  # noqa: E402
 
 W, H = 176, 60
 FLASH, RAM = 0x80000, 0x10000
+CHIP_ID = 0x44209                   # NUC442VG8AE with 64 KB of RAM, as read on another owner's R7 (register 0x40000000)
 TRAP = 0x7ff00                      # return address used for injected interrupts
 IMAGE_LIMIT = 0x3f800                # the firmware keeps its own data in flash from here
 MAIN_LOOP, SETTINGS_LOADED = 0x1112a, 0x17c2c
 CONFIG = 0x200008ec
 BATTERY = 2600
-WDT_MS = 400                        # 2^14 clocks of HCLK/2048, as the firmware sets it (84 MHz assumed)
-TICK_INSNS = 6000                   # approx instructions per 0.1 ms at 84 MHz
+CPU_MHZ = 50.19                     # stock sets the PLL to 22.1184 MHz x 59 / 13 / 2 (0x85639 at 0x40000240)
+WDT_MS = 668                        # 2^14 clocks of HCLK/2048, as the firmware sets it
+TICK_INSNS = 3585                   # approx instructions per 0.1 ms: 5019 clocks at about 1.4 per instruction
 VOL_UP, MENU, VOL_DOWN = 0x4870, 0x4874, 0x4878
 ACTIVE_HIGH = {0x4934, 0x4924}                # input pins that read 0 at rest; all others idle at 1
 TX_WAIT = {0x1b67e: 5, 0x1b66a: 5, 0x1b8aa: 4, 0x1b8be: 4, 0x1b8d0: 4, 0x1b8fa: 4, 0x1b90e: 4}
@@ -173,7 +175,7 @@ def load_ui(path_or_bytes):
 
 
 class R7:
-    def __init__(self, image, eeprom=None, pokes=None):
+    def __init__(self, image, eeprom=None, pokes=None, chip=CHIP_ID, ram=RAM):
         self.pokes, self.main_at, self.txbusy = pokes or {}, None, {}
         self.kick, self.kick_gap = None, (0, 0)  # watchdog: last service time, (longest gap, when)
         self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
@@ -182,13 +184,13 @@ class R7:
         uc.mem_map(0, FLASH)
         uc.mem_write(0, image + b'\xff' * (FLASH - len(image)))
         uc.mem_write(TRAP, b'\xfe\xe7')
-        uc.mem_map(0x20000000, RAM)
+        uc.mem_map(0x20000000, ram)
         self.oled, self.ee = Oled(), Eeprom(eeprom)
         self.dsp = Dsp()
         self.rx = collections.defaultdict(collections.deque)
         self.spi, self.voice = b'', []            # (ms, prompt number)
         self.resumed = None
-        self.regs = {}
+        self.regs = {0: chip}
         self.pins = {}
         self.t = 0                              # 0.1 ms ticks
         self.frames = []                        # (ms, picture)

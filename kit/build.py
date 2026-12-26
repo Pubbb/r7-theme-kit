@@ -7,11 +7,14 @@ What goes where:
   * the 8 lowest-level display routines get that silence switch, stock's own scan bar is switched off,
     and the boot logo call goes to the theme's start-up sequence
   * the start-up self test runs as always with its drawing silenced; each wait inside it paints a picture first
+  * a guard in 296 blank bytes at 0x2f8d8 checks all added code at every start. If it is damaged, stock's own screens are used
+  * the display program gets a higher version number, so the update tool takes it without Recovery Mode
   * radar, GPS, sound and the second display program stay byte-identical, which is checked before anything is written
 """
 import hashlib
 import importlib.util
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -24,13 +27,15 @@ ROOT = Path(__file__).resolve().parent.parent
 CODE_SHA = 'e8cc2ed70445684b34940aaf6e61ba90dea3ef167552de35b895f6a532e36f28'      # stock v1.53, all sections except the camera database
 STOCK_LEN, STOCK_PAD = 0x2f8d8, 0x2fa00
 LIMIT = 0x3f800                                   # the firmware keeps its own data in this flash page
-HOOKS_AT, ART_AT = 0x2fa00, 0x2fb40
+GUARD_AT, HOOKS_AT, ART_AT = STOCK_LEN, 0x2fa00, 0x2fb40
+VERSION_AT, STOCK_VERSION, FIRST_VERSION = 0x400, 7 << 10 | 153, 201      # model << 10 | version; the detector shows 201 as 2.01
+CHECK_CALL, SET_COLOUR = 0x5052, 0x9d60           # the first call of the boot screen routine, also made after a watchdog restart
 UPDATE_CALL, UPDATE = 0x1c05c, 0x700c             # main loop: update the display
 SCAN_CALL, SCAN = 0x9296, 0x58dc                  # stock's scan bar
 BOOT_CALL, BOOT_LOGO = 0x505e, 0x6dd4
 HOLD_AT, HOLD_STEPS, DELAY_MS = 0x5076, 14, 0xf570      # the start-up picture stays 14 x 50 ms
 TEST_CALL, TEST = 0x5088, 0x50e4                  # start-up self test, and the waits inside it:
-TEST_WAITS = {0x50f6: 'title', 0x5108: 'title', 0x511c: 'title', 0x5140: 'title', 0x53ca: 'step', 0x53ee: 'step', 0x5408: 'step'}
+TEST_WAITS = (0x50f6, 0x5108, 0x511c, 0x5140, 0x53ca, 0x53ee, 0x5408)      # the first four belong to the title
 GATE = 0x20001200                                 # same as ST in engine.rs
 LCD = {0x1785c: 'begin', 0x17866: 'begin', 0x17870: 'setx', 0x17880: 'setx', 0x17890: 'sety', 0x178a0: 'sety',
        0x17932: 'put', 0x1793e: 'put'}
@@ -130,7 +135,7 @@ def compile_theme(gen, theme_rs, at, work):
     lld = next((p for p in root.glob('lib/rustlib/*/bin/rust-lld*') if p.is_file()), None)
     if lld is None:
         raise Problem('rust-lld was not found. Install Rust with rustup (https://rustup.rs), not from a Linux package manager.')
-    r = subprocess.run([str(lld), '-flavor', 'gnu', '-T', str(work / 'link.ld'), '--gc-sections', *sum((['-u', x] for x in ('boot_frame', 'classify', 'test_switch', 'test_wait')), []),
+    r = subprocess.run([str(lld), '-flavor', 'gnu', '-T', str(work / 'link.ld'), '--gc-sections', *sum((['-u', x] for x in ('boot_frame', 'classify', 'test_switch', 'test_wait', 'start_up')), []),
                         '-o', str(work / 'all.elf'), str(work / 'all.o'), *libs], capture_output=True, text=True)
     if r.returncode:
         raise Problem('Linking failed. If it says "undefined symbol: core::panicking...", theme.rs divides by a variable or indexes an array.\n' + r.stderr[-2500:])
@@ -150,17 +155,23 @@ def compile_theme(gen, theme_rs, at, work):
     return e[text[4]:text[4] + text[5]], syms
 
 
+def assemble(src, start, end):
+    """Hex as it is; a number is a call to that address, ('jump', x) goes there without coming back. Every piece starts on a multiple of 4."""
+    out, at = b'', {}
+    for k, parts in src.items():
+        at[k] = start + len(out)
+        for x in parts:
+            here = start + len(out)
+            out += bytes.fromhex(x) if isinstance(x, str) else branch(here, x) if isinstance(x, int) else branch(here, x[1], link=False)
+        out += b'\0' * (-len(out) % 4)
+    assert len(out) <= end - start
+    return out + b'\xff' * (end - start - len(out)), at
+
+
 def hooks(syms, boot_frames, boot_ms):
     """The few instructions that connect stock to the engine. Hex on the left, meaning on the right; an address is a call to it."""
-    skip = {'begin': '19b9', 'setx': '31b9', 'sety': '31b9', 'put': '21b9'}
-    gate = lambda k: '41f20021 c2f20001 0978 ' + skip[k]        # noqa: E731    r1 = byte at GATE; if set, jump to the final "return"
-    assert GATE == 0x20001200                                  # written into the instructions above and below
-    out3 = '4ff0c042 1170 5070'                                # r2 = display; command r1; data r0
-    src = {
-        'begin': [gate('begin'), '5c20 4ff0c041 0870', '7047'],             # command 0x5c: pixels follow; return
-        'setx': [gate('setx'), '1521', out3, 'af21 5170', '7047'],          # command 0x15: from column r0 to 175; return
-        'sety': [gate('sety'), '7521', out3, '3b21 5170', '7047'],          # command 0x75: from line r0 to 59; return
-        'put': [gate('put'), '0112 4ff0c042 5170 5070', '7047'],            # pixel: high byte, low byte; return
+    assert GATE == 0x20001200                                  # written into the instructions below
+    out, at = assemble({
         'update': ['70b5', syms['classify'],                                # save registers; r0 = whose screen is it?
                    '0446 41f20025 c2f20005',                                # r4 = answer, r5 = GATE
                    '0cb1 0121 2970',                                        # ours: close the gate
@@ -170,21 +181,55 @@ def hooks(syms, boot_frames, boot_ms):
         'boot': ['10b5 0024', '2046', syms['boot_frame'],                   # r4 = 0; again: boot_frame(r4)
                  '%02x20' % boot_ms, DELAY_MS,                              # wait
                  '641c %02x2c f6db' % boot_frames, '10bd'],                 # r4 += 1; if r4 < boot_frames: again; return
-        # stock's self test keeps r4 = which signal, r6 = which strength, r8 = number for the left-hand box
         'test': ['10b5 0120', syms['test_switch'], TEST, '0020', syms['test_switch'], '10bd'],
-        'title': ['08b5 0021', syms['test_wait'], DELAY_MS, '08bd'],                       # r0 = ms (from stock), r1 = 0
-        'step': ['08b5 611c 3246 4346', syms['test_wait'], DELAY_MS, '08bd']}              # r1 = r4 + 1, r2 = r6, r3 = r8
-    out, at = b'', {}
-    for k, parts in src.items():
-        at[k] = HOOKS_AT + len(out)
-        for x in parts:
-            out += branch(HOOKS_AT + len(out), x) if isinstance(x, int) else bytes.fromhex(x)
-        out += b'\0' * (-len(out) % 4)
-    assert len(out) <= ART_AT - HOOKS_AT
-    return out + b'\xff' * (ART_AT - HOOKS_AT - len(out)), at
+        # stock's self test keeps r4 = which signal, r6 = which strength, r8 = number for the left-hand box
+        'wait': ['08b5 0021 45f24613 9e45 02d3',                            # r0 = ms (from stock), r1 = 0; called from before 0x5146, the title: skip the next line
+                 '611c 3246 4346',                                          # r1 = r4 + 1, r2 = r6, r3 = r8
+                 syms['test_wait'], DELAY_MS, '08bd'],
+        'nothing': ['7047']}, HOOKS_AT, ART_AT)
+    return out, {**at, 'start_up': syms['start_up']}
 
 
-def build(name):
+def added_sum(b):
+    t = 0
+    for w, in struct.iter_unpack('<I', b):
+        t = (t * 33 + w) & 0xFFFFFFFF
+    return t
+
+
+def guard(high, added):
+    """The part that has to work even when everything after 0x2fa00 is missing or damaged. It fits in bytes that stock leaves blank.
+    'check' runs at every start: r2 = r2 * 33 + word over all that was added. Only if the sum is right is GATE + 3 set to 1,
+    and only then do the others go to the theme. If not, they go where stock went, and the detector shows stock's own screens.
+    The four numbers it needs stand at the very end; '49', '4b' and '48' in the first instructions load them from there."""
+    rest = '4ff0c042 1170 5070'                                # r2 = display; command r1; data r0
+    either = lambda load, ours, stocks: [load + ' db78 012b 01d1', ('jump', ours), ('jump', stocks)]       # noqa: E731    r3 = byte at GATE + 3; 1: ours
+    end = HOOKS_AT - 16
+    out, at = assemble({
+        'begin': ['4549 0978 19b9', '5c20 4ff0c041 0870', '7047'],                   # r1 = byte at GATE, if set: return. command 0x5c: pixels follow
+        'setx': ['4149 0978 31b9', '1521', rest, 'af21 5170', '7047'],               # command 0x15: from column r0 to 175
+        'sety': ['3b49 0978 31b9', '7521', rest, '3b21 5170', '7047'],               # command 0x75: from line r0 to 59
+        'put': ['3549 0978 21b9', '0112 4ff0c042 5170 5070', '7047'],                # pixel: high byte, low byte
+        'update': either('304b', high['update'], UPDATE),
+        'boot': either('2c4b', high['boot'], BOOT_LOGO),
+        'test': either('284b', high['test'], TEST),
+        'wait': either('244b', high['wait'], DELAY_MS),
+        'scan': either('204b', high['nothing'], SCAN),
+        'check': ['1c4b 01b5 1c48 1d49 0022',                                        # r3 = GATE; keep r0; r0 = 0x2fa00, r1 = number of words, r2 = 0
+                  '50f804cb 02eb4212 6244 0139 f8d1',                                # again: r2 = r2 * 33 + next word; one less; not 0: again
+                  '1970 1948 9042 01d1 4ff00101 d970 01d1',                          # gate open; is r2 the right sum? GATE + 3 = 1 or 0; if 0 skip the next
+                  high['start_up'],
+                  'bde80140', ('jump', SET_COLOUR)]}, GUARD_AT, end)                 # r0 back; on to what stock wanted to call
+    return out + struct.pack('<4I', GATE, HOOKS_AT, len(added) // 4, added_sum(added)), at
+
+
+def next_version():
+    """Every file gets a higher number than the last, as the update tool skips a number that is already on the detector."""
+    seen = [int(m[1]) for p in (ROOT / 'out').glob('R7_v*_*.bin') for m in [re.match(r'R7_v(\d+)_', p.name)] if m]
+    return max([v for v in seen if v < 1000] + [FIRST_VERSION - 1]) + 1
+
+
+def build(name, version=FIRST_VERSION):
     """Returns (finished file, info). Writes only into build/."""
     _, stock = stock_file()
     folder, theme = load_theme(name)
@@ -209,19 +254,24 @@ def build(name):
     gen = a.rust() + 'const FRAME_TICKS: u32 = %d;\n' % (frame_ms * 10)
     code_at = ART_AT + len(a.b)
     code, syms = compile_theme(gen, folder / 'theme.rs', code_at, ROOT / 'build' / name)
-    hk, at = hooks(syms, frames, boot_ms)
+    hk, high = hooks(syms, frames, boot_ms)
+    added = hk + bytes(a.b) + code
+    added += b'\xff' * (-len(added) % 4)
+    blank, at = guard(high, added)
     patches = {x: branch(x, at[k], link=False) for x, k in LCD.items()}
     for x, old, new in ((UPDATE_CALL, UPDATE, at['update']), (BOOT_CALL, BOOT_LOGO, at['boot']), (TEST_CALL, TEST, at['test']),
-                        *((w, DELAY_MS, at[k]) for w, k in TEST_WAITS.items())):
+                        (SCAN_CALL, SCAN, at['scan']), (CHECK_CALL, SET_COLOUR, at['check']), *((w, DELAY_MS, at['wait']) for w in TEST_WAITS)):
         assert plain[x:x + 4] == branch(x, old)
         patches[x] = branch(x, new)
-    assert plain[SCAN_CALL:SCAN_CALL + 4] == branch(SCAN_CALL, SCAN)
-    patches[SCAN_CALL] = bytes.fromhex('aff30080')             # do nothing
+    assert plain[VERSION_AT:VERSION_AT + 2] == struct.pack('<H', STOCK_VERSION) and 153 < version < 1000
+    number = struct.pack('<H', STOCK_VERSION - 153 + version)
+    patches[VERSION_AT] = number
     patches[HOLD_AT] = struct.pack('<H', 0x2C00 | HOLD_STEPS)
     for x, b in patches.items():
         plain[x:x + len(b)] = b
-    new = bytes(plain) + hk + bytes(a.b) + code
-    new += b'\xff' * (-len(new) % 4)
+    assert plain[GUARD_AT:] == b'\xff' * (HOOKS_AT - GUARD_AT)
+    plain[GUARD_AT:] = blank
+    new = bytes(plain) + added
     padded = rc.pad_len(len(new))
     room = LIMIT - rc.pad_len(1) - code_at + len(a.b) - used
     if padded > LIMIT:
@@ -231,9 +281,9 @@ def build(name):
     assert {i for i in range(STOCK_LEN) if new[i] != orig[i]} <= touched
     w0, = struct.unpack_from('<I', stock, 0)
     out = (struct.pack('<I', w0 & 0xFF000000 | len(new)) + stock[4:u['payload_off']] + rc.scramble(new, key)
-           + rc.ff_pad(key, padded - len(new)) + stock[u['payload_off'] + STOCK_PAD:])
+           + rc.ff_pad(key, padded - len(new)) + number + stock[u['payload_off'] + STOCK_PAD + 2:])
     for x, y in zip(rc.parse(stock), rc.parse(out), strict=True):
         assert x['name'] == y['name']
         if x['name'] != 'ui_nu':
             assert stock[x['payload_off']:x['payload_off'] + x['padded']] == out[y['payload_off']:y['payload_off'] + y['padded']], x['name']
-    return out, dict(art=len(a.b) - used, code=len(code), room=room, left=LIMIT - padded, changed=sum(map(len, patches.values())), places=len(patches))
+    return out, dict(art=len(a.b) - used, code=len(code), room=room, left=LIMIT - padded, changed=sum(map(len, patches.values())), places=len(patches), version=version)
