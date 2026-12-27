@@ -55,12 +55,15 @@ Change it until they say they are happy. Don't go on without that.
 
 ### 5. Build the file
 
+First ask for the hardware number (menu, firmware version, press Menu again). 0.x.x takes the normal build. 1.x.x needs `--hw st`, which has never
+been on a real detector: say that plainly, and that they would be the first. For any other number, stop and say that you don't know.
+
 ```
 python kit.py build <name>
 ```
 
-This runs the full comparison with the original firmware. It takes a few minutes, so allow for that in your timeout. No file is written unless everything passes.
-`note` lines are suggestions; fix them or tell the owner what is missing. The result is `out/R7_v<version>_<name>_<time>.bin` (version 201 or higher), with a report next to it.
+This runs the full comparison with the original firmware. It takes 5 to 10 minutes, so allow for that in your timeout. Run one check at a time. No file is written unless everything passes.
+`note` lines are suggestions; fix them or tell the owner what is missing. The result is `out/R7_v<version>_<name>_nu_<time>.bin` (version 201 or higher; `_st_` with `--hw st`), with a report next to it.
 
 ### 6. Hand over
 
@@ -69,9 +72,10 @@ Give the owner `docs/FLASHING.md` and walk them through it. Tell them plainly:
 - It has been tested in an emulator, which is not the detector. Real colours and speed can differ a little.
 - They flash at their own risk; the authors of this kit are not responsible for a bricked detector, a missed alert, a ticket or anything else.
 - This was tested on one R7 only (firmware 153.150.127, Nuvoton display chip). Nobody knows yet how other units behave.
-- Flashing modified firmware can leave the detector unusable. Recovery Mode usually rescues a failed update, but that isn't guaranteed.
+- Flashing modified firmware can leave the detector unusable. On hardware 0.x.x, Recovery Mode usually rescues a failed update, but that isn't guaranteed.
+- On hardware 1.x.x, nobody has verified the installation, Recovery Mode or the way back. Don't promise any of them. Read them the warning at the top of the steps in `docs/FLASHING.md` before anything else.
 - The radar starts later than on the original firmware, by the length of the start-up animation. `build` prints both times ("Start-up"); tell them the difference.
-- How to go back: flash Uniden's original file the same way.
+- How to go back on hardware 0.x.x: flash Uniden's original file the same way.
 
 Then ask what they see: start-up, home screen, menu, and an alert when they next meet one.
 
@@ -81,9 +85,9 @@ Then ask what they see: start-up, home screen, menu, and an alert when they next
 | --- | --- |
 | `The theme did not compile` | Read the first error. Line numbers refer to `build/<name>/all.rs`, which ends with your `theme.rs`. See "What Rust you can use" in `docs/ENGINE.md` |
 | `undefined symbol: core::panicking` | You divided by a variable or indexed an array. Divide by constants; put tables in `theme.py` |
-| `Too big by ... bytes` | Fewer full-screen pictures (5.3 KB each), or fewer or smaller sprites |
+| `Too big by ... bytes` | Fewer full-screen pictures (5.3 KB each), or fewer or smaller sprites. With `--hw st` there is less than half the room |
 | `frequency / band / direction not found` | It is missing, covered by something, touching a pixel of the same colour, or too low in contrast |
 | `signal bars ...` | `METER_POINTS` in `theme.py` must lie inside your bars, and unlit bars must be exactly `METER_OFF` |
 | `main loop held up`, `radar starts ... later` | `theme_row()` does too much per line. Move sums into a table in `theme.py`, or start-up has too many pictures |
-| `radar decisions differ` | You wrote to memory that isn't yours. Use only the functions in `docs/ENGINE.md`; never call `s()`, `w8()` or `w16()` with your own addresses |
+| `radar decisions differ`, `a radar decision comes ... later` | `theme_row()` may do too much per line. Or you wrote to memory that isn't yours. Use only the functions in `docs/ENGINE.md`; never call `s()`, `w8()` or `w16()` with your own addresses |
 | A screen you didn't theme looks like stock | Correct. Menus, pop-up messages, camera alerts and dark mode stay as Uniden made them |

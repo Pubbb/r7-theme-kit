@@ -36,7 +36,7 @@ All but `theme_row` put things on a list: `text()`, `sprite()`, `boxed()` and so
 | `testing()` | True while the self test shows sample alerts. It calls `theme_alert` and `theme_laser` with X, K, Ka and laser at three strengths, and every function here then gives the sample's values. Mark them, for example with `S_SELFTEST` |
 | `muted()`, `status_text()` | Must be shown on alerts, laser and home: `MUTED`, `Q-RIDE`, `AUTO MEM` ... (up to 8 letters) |
 | `gun_text()` | Name of the laser gun, or empty (`r8(gun_text()) == 0`) |
-| `gps_fix()`, `clock_text()`, `heading()`, `heading_text(h)` | Clock text is empty without a fix; heading is 0 to 7 (N, NE ...) or -1 |
+| `gps_fix()`, `clock_text()`, `heading()`, `heading_text(h)` | Clock text is empty without a fix; heading is 0 to 7 (N, NE ...), or -1 without a fix or before the car has moved. Until the display shows 7 mph (10 km/h) it stays what it was: the heading comes from GPS, and in a parked car that is noise |
 | `box_kind()`, `box_text()` | The value the owner picked in the menu (speed, altitude, voltage, compass): `let (value, unit) = box_text();`. Kind 0 none, 1 number, 2 compass |
 | `mode()`, `mode_text()` | `HWY`, `CITY`, `ADV` |
 | `wants_scan()`, `heartbeat()` | The owner wants to see movement at home; flips between 0 and 1 with every finished radar sweep |
@@ -130,4 +130,4 @@ Draw or cut out the target once and shrink it to eight sizes, one for each signa
 
 Names already used by the engine can't be used again, for example `HOME`, `ALERT`, `LASER`, `BOOT`, `ROW`, `ARROWS`, `GUNS`, `S_LASER`, `S_SELFTEST`, `S_MPH`, `S_GHZ`, `S_NONE`. You can draw with the `S_` ones.
 
-There is room for about 62 KB of art and code. The engine and a typical theme.rs take 13 KB of that.
+There is room for about 62 KB of art and code (about 26 KB with `--hw st`). The engine and a typical theme.rs take 13 KB of that.

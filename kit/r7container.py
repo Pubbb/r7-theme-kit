@@ -90,6 +90,11 @@ def ff_pad(key, n):
     return (scramble(b'\xff' * 4, key) * (n // 4 + 1))[:n]
 
 
+def expect(ok, *what):
+    if not ok:
+        raise ValueError('damaged firmware file: %s' % (what,))
+
+
 def mv_decode(mv):
     return {'mv': mv, 'model': (mv >> 10) & 0x3F, 'version': mv & 0x3FF}
 
@@ -107,7 +112,7 @@ def parse(path_or_bytes):
     snd_len = 0
     if flags & 1:
         tag, hl, snd_len = struct.unpack_from('<4sII', d, pos)
-        assert tag == b'SNDD' and hl == 12, (tag, hl)
+        expect(tag == b'SNDD' and hl == 12, tag, hl)
         secs.append(dict(name='SNDD', tag='SNDD', hdr_off=pos, hdr_len=12, hdr_field=hl,
                          payload_off=pos + 12, length=snd_len, padded=0))
         pos += 12
@@ -118,7 +123,7 @@ def parse(path_or_bytes):
             continue
         P = pad_len(ln)
         tr = d[pos + P:pos + P + 9]
-        assert tr[2:] == term, (name, tr)
+        expect(tr[2:] == term, name, tr)
         mv = struct.unpack_from('<H', tr)[0]
         secs.append(dict(name=name, tag=None, hdr_off=None, hdr_len=0, payload_off=pos, length=ln,
                          padded=P, trailer=tr.hex(), term=term.decode(), **mv_decode(mv)))
@@ -126,7 +131,7 @@ def parse(path_or_bytes):
     if snd_len:
         tail = d[pos + snd_len - 12:pos + snd_len]
         term = d[pos + snd_len:pos + snd_len + 7]
-        assert term == b'DRSWSDB', term
+        expect(term == b'DRSWSDB', term)
         secs.append(dict(name='sound_dbnu', tag=None, hdr_off=None, hdr_len=0, payload_off=pos,
                          length=snd_len, padded=snd_len, trailer=term.hex(), term='DRSWSDB',
                          info_tail=tail_info('STSD', tail)))
@@ -144,29 +149,29 @@ def parse(path_or_bytes):
         if tag in PADDED_TAGS:
             P = pad_len(ln, 1024 if tag == b'BLES' else 512)
             tr = d[pos + P:pos + P + 9]
-            assert tr[2:] == term, (t, tr)
+            expect(tr[2:] == term, t, tr)
             s.update(padded=P, trailer=tr.hex(), term=term.decode(),
                      **mv_decode(struct.unpack_from('<H', tr)[0]))
             pos += P + 9
         elif tag in TAIL_TAGS:
             extra = 2 if tag in (b'GASD', b'SUSD') else 0
             tr = d[pos + ln:pos + ln + extra + 7]
-            assert tr[extra:] == term, (t, tr)
+            expect(tr[extra:] == term, t, tr)
             s.update(padded=ln, trailer=tr.hex(), term=term.decode(),
                      info_tail=tail_info(t, d[pos + ln - 12:pos + ln]))
             pos += ln + extra + 7
         else:
             raise ValueError('unknown section tag %r at %#x' % (tag, pos - 12))
         secs.append(s)
-    assert pos == len(d), (pos, len(d))
+    expect(pos == len(d), pos, len(d))
     # contiguity check: every byte accounted for
     cur = 0
     for s in secs:
         start = s['hdr_off'] if s['hdr_off'] is not None else s['payload_off']
-        assert start == cur, (s['name'], start, cur)
+        expect(start == cur, s['name'], start, cur)
         cur = s['payload_off'] + s['padded'] + len(bytes.fromhex(s.get('trailer', '')))
         s['end'] = cur
-    assert cur == len(d)
+    expect(cur == len(d), cur, len(d))
     return secs
 
 
@@ -239,10 +244,10 @@ def pack(indir, outpath=None, from_plain=False):
             bodies[e['name']] = scramble((ind / e['plain']).read_bytes(), e['key'])
         else:
             bodies[e['name']] = (ind / e['file']).read_bytes()
-        assert len(bodies[e['name']]) % 4 == 0 or e.get('key') is None, e['name']
+        expect(len(bodies[e['name']]) % 4 == 0 or e.get('key') is None, e['name'])
     L = lambda n: len(bodies.get(n, b''))
     flags = man['header_flags']
-    assert L('ui_nu') < (1 << 24)
+    expect(L('ui_nu') < (1 << 24), 'ui_nu too long')
     out = bytearray(struct.pack('<III', L('ui_nu') | (flags << 24), L('dsp_nu'), L('gps_nu')))
     for e in man['sections']:
         n = e['name']

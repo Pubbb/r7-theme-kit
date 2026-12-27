@@ -1,12 +1,12 @@
 """Pictures of every screen of a built theme, taken from the emulator."""
 import os
-from concurrent.futures import ProcessPoolExecutor
 
 from PIL import Image, ImageDraw
 
 import r7emu as E
+import targets as T
+from workers import pool
 
-AUTO_MUTE, BLOCKED = 0x2000036e, 0x2000099c     # held at 1 to get these states without the menus
 GPS = dict(mph=64, heading=1, hour=9, minute=41, altitude=310)
 # title, settings, steps (method, arguments, ms)
 SHOTS = [
@@ -18,7 +18,7 @@ SHOTS = [
     ('Ka ahead, medium', {}, [('signal', ('Ka', 0x70, 'front', 34712), 1200)]),
     ('Ka ahead, strongest', {}, [('signal', ('Ka', 0xFF, 'front', 34712), 1200)]),
     ('K behind, X beside', {}, [('signal', ('X', 0x30, 'side'), 900), ('signal', ('K', 0x80, 'rear'), 1500)]),
-    ('K, muted', {}, [('signal', ('K', 0x60, 'front'), 900), ('press', (0x4860,), 4500)]),
+    ('K, muted', {}, [('signal', ('K', 0x60, 'front'), 900), ('press', ('MUTE',), 4500)]),
     ('POP', {}, [('signal', ('POP', 0x60, 'front'), 1200)]),
     ('MRCD', {}, [('signal', ('MRCD', 0x60, 'front'), 1200)]),
     ('laser, gun known', {0xa: 0}, [('laser', (2,), 900)]),
@@ -26,10 +26,10 @@ SHOTS = [
     # the awkward ones: long texts, full rows, empty screens. One picture each
     ('Ka beside, strongest', {}, [('signal', ('Ka', 0xFF, 'side', 33412), 1200)]),
     ('three signals', {}, [('signal', ('K', 0x30, 'rear'), 900), ('signal', ('X', 0x40, 'side'), 900), ('signal', ('Ka', 0xA0, 'side', 35519), 1500)]),
-    ('long status', {}, [('hold', (AUTO_MUTE, 1), 1500), ('signal', ('K', 0x60, 'front'), 1500)]),
-    ('blocked, from the side', {}, [('hold', (BLOCKED, 1), 1500), ('signal', ('K', 0xF0, 'side'), 1500)]),
+    ('long status', {}, [('hold', ('mute2', 1), 1500), ('signal', ('K', 0x60, 'front'), 1500)]),
+    ('blocked, from the side', {}, [('hold', ('blocked', 1), 1500), ('signal', ('K', 0xF0, 'side'), 1500)]),
     ('laser, long name', {0xa: 0}, [('laser', (4,), 900)]),
-    ('laser, muted', {0xa: 0}, [('hold', (AUTO_MUTE, 1), 500), ('laser', (4,), 1500)]),
+    ('laser, muted', {0xa: 0}, [('hold', ('mute2', 1), 500), ('laser', (4,), 1500)]),
     ('home, km/h', {0xd4: 4, 0xc0: 0}, [('gps', dict(GPS, mph=199, hour=12, minute=59), 1500)]),
     ('home, below sea level', {0xd4: 1, 0xc0: 0}, [('gps', dict(GPS, altitude=-1234, hour=12, heading=3), 1500)]),
     ('home, speed, no GPS', {0xd4: 4}, []),
@@ -40,10 +40,12 @@ AWKWARD = next(i for i, s in enumerate(SHOTS) if s[0] == 'Ka beside, strongest')
 
 
 def shot(job):
-    image, i = job
+    image, i, tname = job
+    t = T.TARGETS[tname]
     if i == -3:                                  # the start-up self test
-        m, t0 = E.R7(image, pokes={0xc8: 1, 0xd1: 1}), []
-        m.uc.hook_add(E.UC_HOOK_CODE, lambda *_: t0.append(m.t), begin=0x50e4, end=0x50e4)
+        m, t0 = E.R7(image, pokes={0xc8: 1, 0xd1: 1}, target=t), []
+        a = t.base + t.test
+        m.uc.hook_add(E.UC_HOOK_CODE, lambda *_: t0.append(m.t), begin=a, end=a)
         while not t0 and not m.fault and m.t < 60000:
             m.run(5)
         out = []
@@ -52,19 +54,19 @@ def shot(job):
             out.append(m.oled.fb.copy())
         return out, m.main_at, m.fault
     if i < 0:
-        m = E.R7(image, pokes={0xc8: 0, 0xd1: 1, 0xd4: 4}).run(3500)
+        m = E.R7(image, pokes={0xc8: 0, 0xd1: 1, 0xd4: 4}, target=t).run(3500)
         if i == -2:
             m.run(1500)
             E.demo(m)
             return m.frames, m.t, m.fault
         # only finished pictures: painting pauses after each one, and the panel stays black until the first
-        shown = [(t, p) for (t, p), (n, _) in zip(m.frames, m.frames[1:] + [(1e9, None)]) if n - t >= 12 and p.any() and t < (m.main_at or 3500)]
+        shown = [(tm, p) for (tm, p), (n, _) in zip(m.frames, m.frames[1:] + [(1e9, None)]) if n - tm >= 12 and p.any() and tm < (m.main_at or 3500)]
         if not shown:
             return [m.oled.fb] * 8, m.main_at, m.fault
         a, b = shown[0][0], shown[-1][0]
-        return [next(p for t, p in reversed(shown) if t <= a + (b - a) * k / 7 + 1) for k in range(8)], m.main_at, m.fault
+        return [next(p for tm, p in reversed(shown) if tm <= a + (b - a) * k / 7 + 1) for k in range(8)], m.main_at, m.fault
     _, pokes, steps = SHOTS[i]
-    m = E.R7(image, pokes={0xc8: 0, 0xd1: 1, **pokes}).run(4500)
+    m = E.R7(image, pokes={0xc8: 0, 0xd1: 1, **pokes}, target=t).run(4500)
     held = []
 
     def run(ms):
@@ -74,11 +76,11 @@ def shot(job):
             m.run(5)
     for act, args, ms in steps:
         if act == 'hold':
-            held.append(args)
+            held.append((getattr(t, args[0]), args[1]))
         elif act == 'press':
-            m.pins[args[0]] = 0
+            m.key(args[0], True)
             m.run(120)
-            m.pins[args[0]] = 1
+            m.key(args[0], False)
         elif isinstance(args, dict):
             getattr(m, act)(**args)
         else:
@@ -87,14 +89,14 @@ def shot(job):
     run(300)
     at = m.t / 10
     two = [m.oled.fb.copy()]                     # a second look 180 ms earlier shows what moves
-    two.insert(0, next((p for t, p in reversed(m.frames) if t <= at - 180), two[0]))
+    two.insert(0, next((p for tm, p in reversed(m.frames) if tm <= at - 180), two[0]))
     return two, m.main_at, m.fault
 
 
-def save(image, stem, gif=False, scale=3):
+def save(image, stem, gif=False, scale=3, target=T.NU, workers=None):
     ids = [-1, -3] + list(range(len(SHOTS))) + ([-2] if gif else [])
-    with ProcessPoolExecutor(max(1, min(14, (os.cpu_count() or 2) - 1))) as ex:
-        res = dict(zip(ids, ex.map(shot, [(image, i) for i in ids])))
+    with pool(workers) as ex:
+        res = dict(zip(ids, ex.map(shot, [(image, i, target.name) for i in ids])))
     for i in ids:
         if res[i][2]:
             print('STOPPED in "%s": %s' % (SHOTS[i][0] if i >= 0 else 'start-up or self test', res[i][2]))

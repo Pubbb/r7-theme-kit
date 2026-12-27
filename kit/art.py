@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
+from targets import NU
+
 FONT = {c: v.split() for c, v in {
     'A': '0E 11 11 1F 11 11 11', 'B': '1E 11 11 1E 11 11 1E', 'C': '0F 10 10 10 10 10 0F', 'D': '1E 11 11 11 11 11 1E',
     'E': '1F 10 10 1E 10 10 1F', 'F': '1F 10 10 1E 10 10 10', 'G': '0F 10 10 13 11 11 0F', 'H': '11 11 11 1F 11 11 11',
@@ -136,8 +138,8 @@ class Art:
         return ''.join('const %s: i32 = 0x%x;\n' % kv for kv in self.const.items()) + ''.join('const %s: u32 = 0x%x;\n' % kv for kv in self.names.items())
 
 
-def common(a, band_colours):
-    """Letters, symbols and texts every theme can use. Addresses 0x1f...-0x20... are labels inside the owner's firmware."""
+def common(a, band_colours, target=NU):
+    """Letters, symbols and texts every theme can use. LABELS points at the band labels inside the owner's firmware."""
     a._add('FONT5', bytes(int(x, 16) for c in range(32, 91) for x in FONT.get(chr(c), ['00'] * 7)))
     a._add('FMT_ROWS', bytes([7, 16, 26, 20, 15, 3, 13, 13, 21, 24, 14]))
     up = np.zeros((15, 17), bool)
@@ -151,7 +153,7 @@ def common(a, band_colours):
     a._add('ARROWS', b''.join(struct.pack('<I', sum(1 << (31 - i) for i in range(17) if r[i])) for m in (up, up[::-1], side) for r in m), 4)
     a._add('TRIS', bytes([0x20, 0x70, 0xF8, 0xF8, 0x70, 0x20, 0x70, 0x70, 0x70]))
     a.table16('BAND_C', [c565({**BAND_COLOURS, **band_colours}[b]) for b in BANDS])
-    a._add('LABELS', struct.pack('<8I', 0x1fd9a, 0x1fd4a, 0x1fcfa, 0x1fdea, 0x1fdea, 0x1fe3a, 0x1fe8a, 0x1feda), 4)
+    a._add('LABELS', struct.pack('<8I', *(target.base + target.band_labels[t] for t in (5, 6, 7, 8, 8, 10, 11, 12))), 4)
     for n, t in {'LASER': 'LASER', 'SELFTEST': 'SELF TEST', 'DASH': '--', 'V': 'V', 'MPH': 'MPH', 'KMH': 'KM/H', 'FT': 'FT', 'M': 'M', 'NONE': '', 'GHZ': 'GHZ'}.items():
         a.text('S_' + n, t)
     pad = lambda ts, n: b''.join(t.encode().ljust(n, b'\0') for t in ts)  # noqa: E731

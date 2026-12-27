@@ -22,7 +22,8 @@ That is the example theme, `night_grid`. All of its art is made by code in this 
 >
 > - This is unofficial. It isn't made, approved or supported by Uniden, and it may void your warranty.
 > - Flashing modified firmware can leave the detector unusable. Uniden's tool has a Recovery Mode that usually rescues a failed
->   update, but we don't know of a test on an R7 with a badly broken theme. If you can't accept losing the detector, stop at the preview.
+>   update, but we don't know of a test on an R7 with a badly broken theme, and nobody has verified it on hardware 1.x.x.
+>   If you can't accept losing the detector, stop at the preview.
 > - Radar detectors are illegal in some places, and so is changing firmware. Check the rules where you live.
 > - Don't look at the animation while you drive. The sounds still tell you everything.
 
@@ -79,6 +80,8 @@ With another Rust version, add its library for this chip: `rustup target add thu
 | `python kit.py check my_theme --quick` | Compares it with the original firmware in about a minute |
 | `python kit.py build my_theme` | Full comparison, then writes the file to flash in `out/` |
 
+`preview`, `check` and `build` use about 60 % of the processors, so you can go on working. `--jobs 2` uses two, for example. The result is the same.
+
 A theme is two files: `theme.py` (colours, pictures, texts) and `theme.rs` (what goes where, and what moves).
 [docs/ENGINE.md](docs/ENGINE.md) lists everything they can use.
 
@@ -86,8 +89,20 @@ A theme is two files: `theme.py` (colours, pictures, texts) and `theme.rs` (what
 
 The kit works with the **R7** and firmware **v1.53**, and refuses anything else, because it depends on exact locations inside that version.
 If Uniden releases a new version, those have to be found again ([docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md)).
-It was tested on one R7 with firmware 153.150.127 (the Update Tool shows this number) and the Nuvoton display chip.
-Uniden's update also holds a display program for another chip, so some R7s may have that one. On those a theme should simply not show up, but nobody has tried it.
+We tested it on one R7 with firmware 153.150.127 (the Update Tool shows this number) and the Nuvoton display chip.
+
+### Two display chips
+
+Uniden's update holds a display program for each of two chips, and a normal build changes only the first one. On the detector, open the menu, go to the firmware version
+and press Menu again: owners report hardware numbers `0.0.0`, `0.1.0` and `1.1.1`. We believe the first digit is the display chip, but that is a conclusion, not something Uniden states.
+
+| Hardware | Display chip | Build with | State |
+| --- | --- | --- | --- |
+| 0.x.x | Nuvoton | `python kit.py build my_theme` | shown to work on our detector; reported to work on two others, hardware `0.0.0` and `0.1.0`, with an earlier version of this kit |
+| 1.x.x | ST | `python kit.py build my_theme --hw st` | **experimental: only run in the emulator, never on a detector** |
+
+`preview`, `play` and `check` take `--hw st` too. The ST chip has room for about 26 KB of art and code instead of 62 KB.
+With the build for the other chip, a theme should simply not show up; nobody has tried that.
 
 ## Sharing
 
